@@ -123,12 +123,37 @@ export function copyData(actor, entry) {
   return data;
 }
 
-function friendTokens(scene, party, level) {
-  const tokens = party.map(pc => scene.tokens.get(pc.tokenId));
-  if (tokens.some((t, i) => !t || !onLevel(t, level) || t.disposition !== CONST.TOKEN_DISPOSITIONS.FRIENDLY ||
-      (t.uuid !== party[i].id && 'Actor.' + t.actorId !== party[i].id))) {
-    throw new Error('Tracker needs a friendly token for each participant. Select one per PC and refresh, or disable tracker setup.');
+function trackerRoster(scene, party, level) {
+  const issues = [];
+  const tokens = [];
+  for (const { id, name, tokenId } of party) {
+    const matches = scene.tokens.contents.filter(t => t.uuid === id || 'Actor.' + t.actorId === id);
+    const onFloor = matches.filter(t => onLevel(t, level));
+    const friendly = onFloor.filter(t => t.disposition === CONST.TOKEN_DISPOSITIONS.FRIENDLY);
+    const chosen = friendly.find(t => t.id === tokenId);
+    if (!matches.length) issues.push(name + ': no token on this scene.');
+    else if (!onFloor.length) issues.push(name + ': token is on a different floor.');
+    else if (!friendly.length) issues.push(name + ': no friendly token on the viewed floor.');
+    else if (!chosen && friendly.length > 1) issues.push(name + ': multiple friendly tokens. Select one and refresh.');
+    else if (!chosen) issues.push(name + ': the friendly token changed. Refresh the party.');
+    else tokens.push(chosen);
   }
+  return { issues, tokens };
+}
+
+export function trackerIssues(party) {
+  const scene = canvas.scene;
+  const level = viewedLevel();
+  if (!canvas.ready || !scene) return ['View the intended scene first.'];
+  if (game.release?.generation >= 14 && !level) return ['Select the intended floor.'];
+  const { issues } = trackerRoster(scene, party, level);
+  if (game.combat) issues.unshift('There is already an active encounter.');
+  return issues;
+}
+
+function friendTokens(scene, party, level) {
+  const { issues, tokens } = trackerRoster(scene, party, level);
+  if (issues.length) throw new Error('Tracker needs a friendly token for each participant. ' + issues.join(' '));
   return tokens;
 }
 
@@ -141,13 +166,8 @@ function checkScene(scene, tracker, level) {
   if (tracker && game.combat) throw new Error('There is already an active encounter. Disable tracker setup or close that encounter first.');
 }
 
-// Confirm only after the actual source documents, scene and participants are known.
-export async function deploy({ plan, index, party, hidden, tracker, confirm }) {
-  const scene = canvas.scene;
-  const level = viewedLevel();
-  checkScene(scene, tracker, level);
+async function formationSources(plan, index) {
   if (!plan.length) throw new Error('Build an encounter first.');
-  if (tracker) friendTokens(scene, party, level);
   const sources = new Map();
   for (const entry of plan) {
     if (!sources.has(entry.uuid)) {
@@ -163,22 +183,77 @@ export async function deploy({ plan, index, party, hidden, tracker, confirm }) {
     }
     reviewRow(index.get(entry.uuid), entry);
   }
+  return sources;
+}
+
+const centerPoint = () => canvas.canvasCoordinatesFromClient({ x: window.innerWidth / 2, y: window.innerHeight / 2 });
+const formationKey = plan => JSON.stringify(plan.map(e => [e.uuid, e.rank, e.cost, e.skills]));
+
+function formation(scene, level, point, sizes) {
+  const spots = positions(scene, sizes, point, level);
+  return spots.map(({ x, y }, i) => ({
+    x, y, width: Math.max(1, sizes[i].width) * scene.dimensions.size,
+    height: Math.max(1, sizes[i].height) * scene.dimensions.size,
+  }));
+}
+
+export function previewIsCurrent(preview, plan) {
+  return !!preview && canvas.ready && canvas.scene === preview.scene &&
+    viewedLevel()?.id === preview.levelId && formationKey(plan) === preview.planKey;
+}
+
+export async function previewPlacement(plan, index, point) {
+  checkGM();
+  const scene = canvas.scene;
+  const level = viewedLevel();
+  checkScene(scene, false, level);
+  const { sceneX, sceneY, sceneWidth, sceneHeight, size } = scene.dimensions;
+  const viewportCenter = centerPoint();
+  const center = point ?? {
+    x: Math.max(sceneX, Math.min(sceneX + sceneWidth - 1, viewportCenter.x)),
+    y: Math.max(sceneY, Math.min(sceneY + sceneHeight - 1, viewportCenter.y)),
+  };
+  if (!Number.isFinite(center.x) || !Number.isFinite(center.y) || center.x < sceneX || center.y < sceneY ||
+      center.x >= sceneX + sceneWidth || center.y >= sceneY + sceneHeight) {
+    throw new Error('The placement point is outside the playable map.');
+  }
+  const sources = await formationSources(plan, index);
+  checkScene(scene, false, level);
+  const markers = formation(scene, level, center, plan.map(e => sources.get(e.uuid).prototypeToken));
+  const blocked = markers[0].x !== sceneX + Math.floor((center.x - sceneX) / size) * size ||
+    markers[0].y !== sceneY + Math.floor((center.y - sceneY) / size) * size;
+  return { scene, levelId: level?.id, planKey: formationKey(plan), point: center, markers, blocked };
+}
+
+// Confirm only after the actual source documents, scene and participants are known.
+export async function deploy({ plan, index, party, hidden, tracker, confirm, preview }) {
+  const scene = canvas.scene;
+  const level = viewedLevel();
+  checkScene(scene, tracker, level);
+  if (tracker) friendTokens(scene, party, level);
+  if (preview && !previewIsCurrent(preview, plan)) throw new Error('The preview no longer matches this scene or roster.');
+  const sources = await formationSources(plan, index);
   const copies = new Map();
   const keys = plan.map(entry => {
     const actor = sources.get(entry.uuid);
     if (!actor.pack && !entry.skills.length) return null;
-    const key = JSON.stringify(entry);
+    const key = formationKey([entry]);
     if (!copies.has(key)) copies.set(key, copyData(actor, entry));
     return key;
   });
-  const point = canvas.canvasCoordinatesFromClient({ x: window.innerWidth / 2, y: window.innerHeight / 2 });
-  checkScene(scene, tracker, level);
-  const sizes = plan.map(e => sources.get(e.uuid).prototypeToken);
-  positions(scene, sizes, point, level);
+  const point = preview?.point ?? centerPoint();
+  const currentFormation = () => {
+    checkScene(scene, tracker, level);
+    const markers = formation(scene, level, point, plan.map(e => sources.get(e.uuid).prototypeToken));
+    if (preview && JSON.stringify(markers) !== JSON.stringify(preview.markers)) {
+      throw new Error('The previewed positions or token sizes changed. Update the preview before placing.');
+    }
+    return markers;
+  };
+  currentFormation();
   if (!(await confirm(destination(), copies.size))) return false;
-  checkScene(scene, tracker, level);
+  const spots = currentFormation();
   const friends = tracker ? friendTokens(scene, party, level) : [];
-  const spots = positions(scene, sizes, point, level);
   const created = [];
   let placed = [];
   let combat;
@@ -191,7 +266,8 @@ export async function deploy({ plan, index, party, hidden, tracker, confirm }) {
     }
     const tokenData = await Promise.all(plan.map(async (entry, i) => {
       const actor = copies.get(keys[i]) ?? sources.get(entry.uuid);
-      const options = { ...spots[i], actorLink: false, hidden, disposition: CONST.TOKEN_DISPOSITIONS.HOSTILE };
+      const { x, y } = spots[i];
+      const options = { x, y, actorLink: false, hidden, disposition: CONST.TOKEN_DISPOSITIONS.HOSTILE };
       if (level) {
         options.level = level.id;
         const bottom = level.elevation.bottom;
@@ -200,7 +276,9 @@ export async function deploy({ plan, index, party, hidden, tracker, confirm }) {
       const token = await actor.getTokenDocument(options, { parent: scene });
       return token.toObject();
     }));
-    checkScene(scene, tracker, level);
+    if (preview) currentFormation();
+    else checkScene(scene, tracker, level);
+    if (tracker) friendTokens(scene, party, level);
     placed = await scene.createEmbeddedDocuments('Token', tokenData);
     if (placed.length !== plan.length) throw new Error('Some tokens could not be placed.');
     checkScene(scene, tracker, level);

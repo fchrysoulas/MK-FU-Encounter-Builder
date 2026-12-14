@@ -18,6 +18,8 @@ const files = [
   ...manifest.styles,
   'scripts/encounter.mjs',
   'scripts/foundry.mjs',
+  'scripts/saves.mjs',
+  'scripts/preview.mjs',
 ];
 const archive = `${manifest.id}.zip`;
 const temporaryArchive = `${manifest.id}-${process.pid}.zip`;

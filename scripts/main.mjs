@@ -1,5 +1,7 @@
 import { ID, TYPES, partyBudget, rankName, eligible, row, generate, variants, assess } from './encounter.mjs';
-import { checkGM, partyOptions, library, deploy, destination } from './foundry.mjs';
+import { checkGM, partyOptions, library, deploy, destination, previewPlacement, previewIsCurrent, trackerIssues } from './foundry.mjs';
+import { MapPreview } from './preview.mjs';
+import { mergeNamed, parseBackup, partyPreferences, readPartyStore } from './saves.mjs';
 
 const esc = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;')
   .replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
@@ -12,6 +14,9 @@ const icon = name => `<i class="fa-solid fa-${name}" aria-hidden="true"></i>`;
 const rankKey = x => x.rank + '-' + x.cost;
 const describe = p => `Lv ${p.level} · ${p.name} · ${rankName(p)} · ${p.source}${p.folder ? ' / ' + p.folder : ''}`;
 const cap = s => s[0].toUpperCase() + s.slice(1);
+
+const lockButton = entry => `<button data-cmd="lock" title="${entry.locked ? 'Unlock enemy' : 'Lock enemy'}"
+  aria-label="Lock enemy for rerolls" aria-pressed="${!!entry.locked}">${icon(entry.locked ? 'lock' : 'lock-open')}</button>`;
 
 function affinityLine(p) {
   const values = [[-1, 'Weak', 'weak'], [1, 'Resist', 'resist'], [2, 'Immune', 'immune'], [3, 'Absorb', 'absorb']];
@@ -38,6 +43,7 @@ function rosterCard(entry, i, p, source) {
       <select class="mk-rank" data-field="rank" aria-label="Rank" ${disabled(ranks.length === 1)}>
         ${ranks.map(r => opt(rankKey(r), rankName(r), rankKey(p))).join('')}
       </select>
+      ${lockButton(entry)}
       <button data-cmd="swap" title="Replace with another filtered NPC of equal cost" aria-label="Replace ${esc(p.name)}">${icon('shuffle')}</button>
       <button data-cmd="remove" title="Remove" aria-label="Remove ${esc(p.name)}">${icon('xmark')}</button>
     </div>
@@ -48,7 +54,7 @@ function rosterCard(entry, i, p, source) {
 
 const defaults = () => ({
   difficulty: 'normal', style: 'mixed', promote: false, min: 5, max: 10, species: [], query: '',
-  sources: ['world'], damage: [], hidden: true, tracker: false, party: [], name: '', plan: [],
+  sources: ['world'], damage: [], hidden: true, tracker: false, preferVariety: false, party: [], name: '', plan: [],
 });
 
 export class Builder {
@@ -56,18 +62,31 @@ export class Builder {
     this.root = root;
     this.state = defaults();
     this.key = [ID, game.world.id, game.user.id].join('.');
+    this.partyKey = this.key + '.parties';
     this.index = new Map();
     this.saved = [];
     try {
-      const saved = JSON.parse(localStorage.getItem(this.key) || '[]');
-      if (!Array.isArray(saved)) throw new Error('Invalid encounter list');
-      this.saved = saved;
+      this.saved = this.readDrafts();
     } catch (error) {
       this.storageError = 'Local saves are unavailable. Check browser storage.';
       console.warn(ID, error);
     }
     this.people = partyOptions();
+    this.partyPresets = [];
+    this.partyName = '';
     this.state.party = this.people.initial;
+    try {
+      const { presets, selection } = readPartyStore(localStorage, this.partyKey);
+      this.partyPresets = presets;
+      if (selection) {
+        this.partyName = presets.some(p => p.name === selection.name) ? selection.name : '';
+        this.state.party = selection.members;
+        Object.assign(this.state, partyPreferences(selection));
+      }
+    } catch (error) {
+      this.partyStorageError = 'Saved parties are unavailable. Check browser storage.';
+      console.warn(ID, error);
+    }
     this.setLevels();
     root.onclick = e => {
       const button = e.target.closest('[data-cmd]');
@@ -103,26 +122,74 @@ export class Builder {
     this.state.max = this.state.min + 5;
   }
 
+  readDrafts() {
+    const saved = JSON.parse(localStorage.getItem(this.key) ?? '[]');
+    if (!Array.isArray(saved)) throw new Error('Invalid encounter list');
+    return saved;
+  }
+
+  savePartySelection(name = '', updatePresets = presets => presets) {
+    try {
+      const presets = updatePresets(readPartyStore(localStorage, this.partyKey).presets);
+      const selection = {
+        name: presets.some(p => p.name === name) ? name : '', members: this.state.party, ...partyPreferences(this.state),
+      };
+      localStorage.setItem(this.partyKey, JSON.stringify({ presets, selection }));
+      this.partyPresets = presets;
+      this.partyName = selection.name;
+      this.partyStorageError = '';
+    } catch (error) {
+      throw new Error('Could not save parties in this browser.', { cause: error });
+    }
+  }
+
+  clearPreview() {
+    this.mapPreview?.close();
+    this.mapPreview = null;
+  }
+
+  async importBackup(file) {
+    const backup = parseBackup(await file.text(), game.world.id);
+    const current = readPartyStore(localStorage, this.partyKey);
+    const drafts = this.readDrafts();
+    const nextDrafts = mergeNamed(drafts, backup.drafts);
+    const presets = mergeNamed(current.presets, backup.parties.presets);
+    const selection = current.selection ?? backup.parties.selection;
+    if (!current.selection && selection && current.presets.some(p => p.name === selection.name)) selection.name = '';
+    const storedDrafts = localStorage.getItem(this.key);
+    localStorage.setItem(this.key, JSON.stringify(nextDrafts));
+    try {
+      localStorage.setItem(this.partyKey, JSON.stringify({ presets, selection }));
+    } catch (error) {
+      if (storedDrafts == null) localStorage.removeItem(this.key);
+      else localStorage.setItem(this.key, storedDrafts);
+      throw error;
+    }
+    this.saved = nextDrafts;
+    this.partyPresets = presets;
+    if (!current.selection && selection) {
+      this.state.party = selection.members;
+      this.partyName = presets.some(p => p.name === selection.name) ? selection.name : '';
+      Object.assign(this.state, partyPreferences(selection));
+      this.setLevels();
+    }
+    return `Imported ${presets.length - current.presets.length} parties and ${nextDrafts.length - drafts.length} drafts. Existing names kept.`;
+  }
+
   get matches() {
     return eligible(this.profiles || [], this.state);
   }
 
   async refresh(state) {
     const profiles = await library(state.sources);
-    const people = partyOptions();
-    const available = new Set([...people.pcs, ...people.allies].map(p => p.id));
-    const missing = state.party.filter(id => !available.has(id));
     const index = new Map(profiles.map(p => [p.uuid, p]));
     const retained = state.plan.filter(e => index.has(e.uuid));
     const removed = state.plan.length - retained.length;
-    const notices = [];
-    if (missing.length) notices.push(missing.length + ' participant(s) unavailable.');
-    if (removed) notices.push(removed + ' unavailable NPC(s) dropped from the draft.');
-    this.people = people;
-    this.state = { ...state, party: state.party.filter(id => available.has(id)), plan: retained };
+    this.people = partyOptions();
+    this.state = { ...state, plan: retained };
     this.profiles = profiles;
     this.index = index;
-    return notices.join(' ');
+    return removed ? removed + ' unavailable NPC(s) dropped from the draft.' : '';
   }
 
   catalog() {
@@ -134,7 +201,7 @@ export class Builder {
     const pool = variants(list, this.state.promote, 6);
     for (const button of this.root.querySelectorAll('[data-cmd="swap"]')) {
       const entry = this.state.plan[Number(button.closest('article').dataset.index)];
-      button.disabled = !pool.some(x => x.cost === entry.cost && x.uuid !== entry.uuid);
+      button.disabled = entry.locked || !pool.some(x => x.cost === entry.cost && x.uuid !== entry.uuid);
     }
   }
 
@@ -142,6 +209,9 @@ export class Builder {
     const field = input.dataset.field;
     if (field === 'name' || field === 'query') return;
     const s = this.state;
+    if (field === 'party-preset') return this.act('select-party', input.value);
+    if (field === 'import-file') return input.files[0] && this.act('import', input.files[0]);
+    if (field === 'difficulty') return this.act('party-preference', { difficulty: input.value });
     const entry = s.plan[Number(input.closest('article')?.dataset.index)];
     if (field === 'rank') {
       const options = variants([this.index.get(entry.uuid)], true, 6);
@@ -150,12 +220,13 @@ export class Builder {
       entry.skills[Number(input.dataset.skill)] = input.value;
     } else if (Array.isArray(s[field])) {
       const values = input.checked ? [...s[field], input.value] : s[field].filter(x => x !== input.value);
+      if (field === 'party') return this.act('set-party', values);
+      if (field === 'damage') return this.act('party-preference', { damage: values });
       if (field === 'sources') {
         this.act('sources', values);
         return;
       }
       s[field] = values;
-      if (field === 'party') this.setLevels();
     } else {
       s[field] = input.type === 'checkbox' ? input.checked : input.type === 'number' ? Number(input.value) : input.value;
     }
@@ -175,7 +246,7 @@ export class Builder {
       switch (cmd) {
         case 'init':
         case 'refresh':
-          message = await this.refresh(s) || this.storageError || '';
+          message = await this.refresh(s) || this.storageError || this.partyStorageError || '';
           break;
         case 'sources':
           message = await this.refresh({ ...s, sources: arg });
@@ -183,20 +254,78 @@ export class Builder {
         case 'detect':
           this.people = partyOptions();
           s.party = this.people.initial;
+          this.partyName = '';
           this.setLevels();
+          this.savePartySelection();
           break;
+        case 'set-party':
+          s.party = arg;
+          this.partyName = '';
+          this.setLevels();
+          this.savePartySelection();
+          break;
+        case 'party-preference':
+          Object.assign(s, arg);
+          this.partyName = '';
+          this.savePartySelection();
+          break;
+        case 'select-party': {
+          const preset = readPartyStore(localStorage, this.partyKey).presets.find(p => p.name === arg);
+          this.people = partyOptions();
+          s.party = preset ? [...preset.members] : s.party;
+          if (preset) Object.assign(s, partyPreferences(preset));
+          this.partyName = preset?.name ?? '';
+          this.setLevels();
+          this.savePartySelection(this.partyName);
+          break;
+        }
+        case 'save-party': {
+          if (!s.party.length) throw new Error('Select participants before saving a party.');
+          const name = await foundry.applications.api.DialogV2.prompt({
+            window: { title: 'Save party' },
+            content: `<label>Party name <input name="name" maxlength="80" required autofocus value="${esc(this.partyName)}"></label>`,
+            ok: { label: 'Save', callback: (_event, button) => button.form.elements.namedItem('name').value.trim() },
+            rejectClose: false,
+          });
+          if (name == null) break;
+          if (!name) throw new Error('Enter a party name.');
+          const exists = readPartyStore(localStorage, this.partyKey).presets.some(p => p.name === name);
+          if (exists && !await this.ask('Replace saved party?', esc(name))) break;
+          this.savePartySelection(name, presets => [
+            ...presets.filter(p => p.name !== name), { name, members: [...s.party], ...partyPreferences(s) },
+          ]);
+          message = 'Party saved in this browser.';
+          break;
+        }
+        case 'delete-party': {
+          const name = this.partyName;
+          if (!name || !await this.ask('Delete saved party?', esc(name))) break;
+          this.savePartySelection('', presets => presets.filter(p => p.name !== name));
+          break;
+        }
         case 'add': {
           const p = this.index.get(this.root.querySelector('[data-list]').value);
           if (p) s.plan.push(row(p));
           break;
         }
         case 'generate':
-          s.plan = generate(this.matches, this.budget.target, s.style, s.promote);
+          s.plan = generate(this.matches, this.budget.target, s.style, s.promote, Math.random, {
+            locked: s.plan.filter(e => e.locked), preferVariety: s.preferVariety,
+          });
+          break;
+        case 'lock':
+          s.plan[arg].locked = !s.plan[arg].locked;
           break;
         case 'swap': {
           const old = s.plan[arg];
-          const choices = variants(this.matches, s.promote, old.cost).filter(x => x.cost === old.cost && x.uuid !== old.uuid);
+          if (old.locked) break;
+          let choices = variants(this.matches, s.promote, old.cost).filter(x => x.cost === old.cost && x.uuid !== old.uuid);
           if (!choices.length) throw new Error('No other matching NPC of this cost. Broaden the filters.');
+          if (s.preferVariety) {
+            const used = new Set(s.plan.map(e => e.uuid));
+            const unused = choices.filter(e => !used.has(e.uuid));
+            if (unused.length) choices = unused;
+          }
           s.plan[arg] = choices[Math.floor(Math.random() * choices.length)];
           break;
         }
@@ -216,7 +345,9 @@ export class Builder {
         case 'load': {
           const draft = this.saved.find(d => d.name === selected);
           if (!draft) throw new Error('Select a saved encounter.');
-          message = await this.refresh({ ...structuredClone(draft), hidden: true, tracker: false });
+          message = await this.refresh({ ...defaults(), ...structuredClone(draft), hidden: true, tracker: false });
+          this.partyName = '';
+          this.savePartySelection();
           break;
         }
         case 'delete': {
@@ -226,8 +357,49 @@ export class Builder {
           this.saved = kept;
           break;
         }
+        case 'export': {
+          const data = {
+            module: ID, version: 1, world: game.world.id,
+            parties: readPartyStore(localStorage, this.partyKey), drafts: this.readDrafts(),
+          };
+          const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+          const link = this.root.ownerDocument.createElement('a');
+          link.href = url;
+          link.download = ID + '-backup.json';
+          link.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          message = 'Party and encounter backup exported.';
+          break;
+        }
+        case 'import':
+          message = await this.importBackup(arg);
+          break;
+        case 'preview': {
+          const placement = await previewPlacement(s.plan, this.index, arg);
+          if (this.closed) break;
+          this.clearPreview();
+          this.mapPreview = new MapPreview(placement, s.plan, point => this.act('preview', point), () => {
+            this.clearPreview();
+            if (!this.busy) this.draw('Scene or level changed. Preview placement again.');
+          });
+          message = placement.blocked
+            ? 'The chosen spot is occupied or too close to the map edge. Preview shows the nearest fit.'
+            : 'Preview only. Check the marked positions for walls and terrain before confirming.';
+          break;
+        }
+        case 'clear-preview':
+          this.clearPreview();
+          break;
+        case 'move-preview':
+          this.mapPreview?.pickPoint();
+          message = 'Click the map to move the preview. Press Escape to cancel picking.';
+          break;
         case 'deploy': {
           const { party } = this.participants;
+          const preview = this.mapPreview?.placement;
+          if (!previewIsCurrent(preview, s.plan)) throw new Error('Preview placement on the intended scene first.');
+          this.mapPreview.cancelPicking();
+          if (s.tracker && party.length !== s.party.length) throw new Error('Remove unavailable participants or disable tracker setup.');
           const live = partyOptions();
           const now = [...live.pcs, ...live.allies].filter(p => s.party.includes(p.id));
           const snapshot = ({ id, level, extra, tokenId }) => [id, level, extra, tokenId];
@@ -237,15 +409,18 @@ export class Builder {
           const report = assess(s.plan, this.index, this.budget, party, s.damage);
           if (report.spent !== this.budget.target) throw new Error('Match the target budget before placing tokens.');
           const placed = await deploy({
-            plan: s.plan, index: this.index, party, hidden: s.hidden, tracker: s.tracker,
+            plan: s.plan, index: this.index, party, hidden: s.hidden, tracker: s.tracker, preview,
             confirm: (scene, copies) => this.ask('Deploy encounter?', `
-              <p>Place <b>${s.plan.length} ${s.hidden ? 'hidden' : 'visible'} enemies</b> near the center of your view on <b>${esc(scene)}</b>?</p>
-              <p>${report.foes.map(p => esc(p.name) + ' (' + rankName(p) + ')').join(', ')}</p>
+              <p>Place <b>${s.plan.length} ${s.hidden ? 'hidden' : 'visible'} enemies</b> at the previewed positions on <b>${esc(scene)}</b>?</p>
+              <ol>${report.foes.map(p => `<li>${esc(p.name)} (${rankName(p)})</li>`).join('')}</ol>
               <p>${copies} new GM-only [MK] Actor copies will remain in the world. Check the positions for terrain and walls.</p>
               ${s.tracker ? `<p>Create an unstarted encounter with the enemies and ${party.map(p => esc(p.name)).join(', ')}. Project FU combatant hooks will run.</p>` : ''}
               ${report.warnings.map(w => `<p>${esc(w)}</p>`).join('')}`),
           });
-          if (placed) message = 'Encounter placed' + (s.hidden ? ' with hidden enemies.' : '.') + ' Check positions before play.';
+          if (placed) {
+            this.clearPreview();
+            message = 'Encounter placed' + (s.hidden ? ' with hidden enemies.' : '.') + ' Check positions before play.';
+          }
           break;
         }
       }
@@ -256,7 +431,7 @@ export class Builder {
       this.busy = false;
       this.root.inert = false;
       this.root.removeAttribute('aria-busy');
-      this.draw(message);
+      if (!this.closed) this.draw(message);
     }
   }
 
@@ -266,7 +441,13 @@ export class Builder {
 
   draw(message = '') {
     const s = this.state;
+    if (this.mapPreview && !previewIsCurrent(this.mapPreview.placement, s.plan)) this.clearPreview();
     const { party } = this.participants;
+    const available = new Set(party.map(p => p.id));
+    const unavailable = s.party.filter(id => !available.has(id));
+    const trackerBlocks = s.tracker
+      ? [...trackerIssues(party), ...unavailable.map(id => 'Unavailable participant: ' + id)]
+      : [];
     let budget, report;
     try {
       budget = this.budget;
@@ -286,6 +467,7 @@ export class Builder {
       const p = this.index.get(r.uuid);
       const foe = report?.foes[i];
       if (!foe) return `<article data-index="${i}" class="mk-line"><b class="mk-grow">${esc(p?.name ?? 'Unknown NPC')} · ${rankName(r)}</b>
+        ${lockButton(r)}
         <button data-cmd="remove">Remove</button></article>`;
       return rosterCard(r, i, foe, p);
     };
@@ -302,8 +484,17 @@ export class Builder {
       <div class="mk-columns">
         <aside>
           <div class="mk-line"><b class="mk-grow">Party</b><button data-cmd="detect" title="Use selected PCs, scene PCs or player-owned PCs">${icon('users')} Detect</button></div>
+          <div class="mk-line">
+            <select class="mk-grow" data-field="party-preset" aria-label="Saved parties">
+              ${opt('', 'Current selection', this.partyName)}
+              ${this.partyPresets.map(p => opt(p.name, p.name, this.partyName)).join('')}
+            </select>
+            <button data-cmd="save-party" title="Save party" aria-label="Save party" ${disabled(!s.party.length)}>${icon('floppy-disk')}</button>
+            <button data-cmd="delete-party" title="Delete saved party" aria-label="Delete saved party" ${disabled(!this.partyName)}>${icon('trash-can')}</button>
+          </div>
           <div class="mk-party">${this.people.pcs.map(p => tick('party', p.id, p.name + ' · Lv ' + p.level, s.party.includes(p.id))).join('') || '<small>No PC Actors found.</small>'}
-            ${this.people.allies.map(p => tick('party', p.id, p.name + ' · Ally', s.party.includes(p.id))).join('')}</div>
+            ${this.people.allies.map(p => tick('party', p.id, p.name + ' · Ally', s.party.includes(p.id))).join('')}
+            ${unavailable.map(id => tick('party', id, 'Unavailable · ' + id, true)).join('')}</div>
           <div class="mk-divider"></div>
           <label>Difficulty<select data-field="difficulty">
             ${['easy', 'normal', 'hard'].map((d, i) => opt(d, cap(d) + ['  (−1)', '  (equal)', '  (+1)'][i], s.difficulty)).join('')}
@@ -316,6 +507,7 @@ export class Builder {
             <label>Max level<input data-field="max" type="number" min="5" max="60" value="${s.max}"></label>
           </div>
           ${tick('promote', 'on', 'Allow Soldier promotions', s.promote)}
+          ${tick('preferVariety', 'on', 'Prefer different enemies', s.preferVariety)}
           <div class="mk-divider"></div>
           <div class="mk-line"><b class="mk-grow">NPC library</b><button data-cmd="refresh" title="Refresh participants and NPC sources" aria-label="Refresh">${icon('rotate')}</button></div>
           <details><summary>Sources · ${s.sources.length}</summary>
@@ -330,6 +522,13 @@ export class Builder {
           </details>
           <input data-field="query" type="search" aria-label="Search enemies" placeholder="Name, trait or folder…" value="${esc(s.query)}">
           <small data-count></small>
+          <details>
+            <summary>Backups</summary>
+            <div class="mk-line">
+              <button data-cmd="export">Export JSON</button>
+              <label class="mk-backup-import">Import JSON<input data-field="import-file" type="file" accept=".json,application/json"></label>
+            </div>
+          </details>
         </aside>
 
         <section class="mk-main">
@@ -342,7 +541,8 @@ export class Builder {
           <div class="mk-line">
             <select class="mk-grow" data-list aria-label="Available NPCs"></select>
             <button data-cmd="add">${icon('plus')} Add</button>
-            <button class="mk-primary" data-cmd="generate" ${disabled(!budget)}>${icon('dice')} ${s.plan.length ? 'Reroll all' : 'Generate'}</button>
+            <button class="mk-primary" data-cmd="generate" ${disabled(!budget)}>${icon('dice')}
+              ${s.plan.some(e => e.locked) ? 'Reroll unlocked' : s.plan.length ? 'Reroll all' : 'Generate'}</button>
           </div>
           <div class="mk-line mk-subhead"><b class="mk-grow">Opposition · ${s.plan.length}</b>
             <small>${ready ? 'Budget matched' : budget ? Math.abs(difference) + (difference < 0 ? ' over budget' : ' remaining') : 'No party'}</small>
@@ -354,6 +554,8 @@ export class Builder {
             <small>Try a Normal encounter with enemies at party level.</small></div>`}
           </div>
           ${report?.warnings.length ? `<div class="mk-notes">${report.warnings.map(w => `<div>${icon('triangle-exclamation')} ${esc(w)}</div>`).join('')}</div>` : ''}
+          ${trackerBlocks.length ? `<div class="mk-notes"><b>Tracker setup blocked</b>
+            ${trackerBlocks.map(issue => `<div>${esc(issue)}</div>`).join('')}</div>` : ''}
         </section>
       </div>
       ${message ? `<div class="mk-message" role="status">${esc(message)}</div>` : ''}
@@ -361,7 +563,11 @@ export class Builder {
         ${tick('hidden', 'on', 'Hidden enemies', s.hidden)}
         ${tick('tracker', 'on', 'Prepare tracker', s.tracker)}
         <small class="mk-grow">${esc(destination())}</small>
-        <button data-cmd="deploy" class="mk-primary" ${disabled(!ready)}>${icon('map-pin')} Review &amp; place</button>
+        ${this.mapPreview
+          ? `<button data-cmd="move-preview">Move preview</button>
+             <button data-cmd="clear-preview" title="Clear preview" aria-label="Clear preview">${icon('xmark')}</button>`
+          : `<button data-cmd="preview" ${disabled(!s.plan.length)}>${icon('map-pin')} Preview placement</button>`}
+        <button data-cmd="deploy" class="mk-primary" ${disabled(!ready || !this.mapPreview || trackerBlocks.length)}>Review &amp; place</button>
       </footer>`;
     this.catalog();
     this.root.querySelectorAll('details').forEach((el, i) => { el.open = !!details[i]; });
@@ -390,6 +596,14 @@ class EncounterWindow extends foundry.applications.api.ApplicationV2 {
   _replaceHTML(result, content) {
     content.replaceChildren(result);
   }
+
+  _onClose(options) {
+    if (this.builder) {
+      this.builder.closed = true;
+      this.builder.clearPreview();
+    }
+    return super._onClose(options);
+  }
 }
 
 let app;
@@ -407,18 +621,16 @@ Hooks.once('init', () => {
   game.modules.get(ID).api = { open: openBuilder };
 });
 
-Hooks.on('projectfu.getSystemControlTools', tools => {
-  if (game.user.isGM) tools.push({ name: 'Encounter Builder', icon: 'fa-solid fa-dice', onClick: openBuilder });
-});
-
 Hooks.on('renderActorDirectory', (_app, html) => {
-  if (!game.user.isGM) return;
-  const header = (html[0] ?? html).querySelector('.directory-header');
-  if (!header || header.querySelector('.mk-fu-open')) return;
-  const button = document.createElement('button');
+  if (!game.user.isGM || game.system.id !== 'projectfu') return;
+  const directory = html[0] ?? html;
+  if (directory.querySelector('.mk-fu-open')) return;
+  const header = directory.querySelector('.directory-header, [data-application-part="header"]');
+  const button = directory.ownerDocument.createElement('button');
   button.type = 'button';
   button.className = 'mk-fu-open';
-  button.textContent = 'Encounter Builder';
+  button.innerHTML = icon('dice') + ' Encounter Builder';
   button.onclick = openBuilder;
-  header.append(button);
+  if (header) header.after(button);
+  else directory.prepend(button);
 });

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- Added saved party profiles with remembered rosters, damage types, and difficulty. Open the builder from the Actors sidebar.
+- Added enemy locks, rerolling the remaining budget, and a preference for unused Actor sources.
+- Added numbered placement previews with a movable map anchor and per-participant tracker diagnostics.
+- Added JSON backup and import for saved parties and encounter drafts.
+
 ## 0.2.1
 
 - Added a Foundry manifest URL for installing and updating the module from GitHub Releases.

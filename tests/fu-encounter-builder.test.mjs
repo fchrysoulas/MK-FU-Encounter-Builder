@@ -4,7 +4,9 @@ import { readFile } from 'node:fs/promises';
 import {
   ID, TYPES, partyBudget, profile, row, reviewRow, eligible, generate, assess,
 } from '../scripts/encounter.mjs';
-import { checkGM, copyData, deploy, destination, library, partyOptions, positions } from '../scripts/foundry.mjs';
+import { checkGM, copyData, deploy, destination, library, partyOptions, positions, previewPlacement, trackerIssues } from '../scripts/foundry.mjs';
+import { mergeNamed, parseBackup } from '../scripts/saves.mjs';
+import { MapPreview } from '../scripts/preview.mjs';
 
 const npc = (id, rank = 'soldier', replacedSoldiers = 1, level = 5) => ({
   id, uuid: 'Actor.' + id, type: 'npc', name: 'Foe ' + id, folder: { name: 'Woods' },
@@ -76,6 +78,25 @@ test('generation meets exact constraints with sparse sources, repeated Soldiers 
   assert.throws(() => generate([soldier], 7, 'solo', true), /No exact/);
   assert.equal(generate([champ], 3, 'solo', false)[0].skills.length, 0);
   assert.throws(() => generate([{ ...soldier, hp: 0 }], 3, 'solo', true), /No exact/);
+});
+
+test('reroll keeps locked promotions and fills the budget, preferring other Actor sources when possible', () => {
+  const boss = { ...row(soldier, 'elite', 2), locked: true };
+  boss.skills[0] = 'ice';
+  const second = { ...soldier, uuid: 'Actor.second' };
+  const [kept, ...replacements] = generate([soldier, second], 4, 'boss', false, rng, {
+    locked: [boss], preferVariety: true,
+  });
+  assert.deepEqual(kept, boss);
+  assert.deepEqual(replacements.map(r => [r.uuid, r.cost]), [[second.uuid, 1], [soldier.uuid, 1]]);
+  assert.throws(() => generate(roster, 1, 'mixed', false, rng, { locked: [boss] }), /exceed/);
+  assert.throws(() => generate(roster, 3, 'soldiers', false, rng, { locked: [boss] }), /locks/);
+  assert.throws(() => generate(roster, 2, 'boss', false, rng, { locked: [boss] }), /locks/);
+  assert.deepEqual(generate([], 2, 'mixed', false, rng, { locked: [boss] }), [boss]);
+  const soldierLead = { ...row(soldier), locked: true };
+  assert.deepEqual(generate([elite], 3, 'boss', false, rng, { locked: [soldierLead] }), [soldierLead, row(elite)]);
+  assert.deepEqual(generate([], 3, 'solo', false, rng, { locked: [row(champ)] }), [row(champ)]);
+  assert.deepEqual(generate([soldier, champ], 3, 'mixed', false, rng, { preferVariety: true }), [row(champ)]);
 });
 
 test('promotion preserves the source and scales prepared totals once with explicit new skills', () => {
@@ -176,6 +197,151 @@ async function mockWorld(t, generation = 13) {
   return { calls, source, args };
 }
 
+test('named parties, the latest roster, and older drafts survive reopening the builder', async t => {
+  await mockWorld(t, 14);
+  const hero = game.actors.contents[0];
+  const other = { ...hero, id: 'other', uuid: 'Actor.other', name: 'Other PC', system: { level: { value: 9 } } };
+  game.actors.contents.push(other);
+  const ally = {
+    id: 'ally', uuid: 'Scene.s.Token.ally', name: 'Ally', level: canvas.level, disposition: 1, actor: npc('ally'),
+  };
+  canvas.scene.tokens.contents.push(ally);
+  game.world = { id: 'world-a' };
+  game.user.id = 'gm-a';
+  game.packs.contents = [];
+  const key = `${ID}.world-a.gm-a`;
+  const storage = new Map();
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: { getItem: name => storage.get(name), setItem: (name, value) => storage.set(name, value) },
+  });
+  t.after(() => {
+    if (descriptor) Object.defineProperty(globalThis, 'localStorage', descriptor);
+    else delete globalThis.localStorage;
+  });
+  const hooks = new Map();
+  globalThis.Hooks = { once() {}, on: (hook, handler) => hooks.set(hook, handler) };
+  t.after(() => { delete globalThis.Hooks; });
+  let name = 'North';
+  let opened = false;
+  foundry.applications = { api: {
+    ApplicationV2: class { render() { opened = true; } },
+    DialogV2: {
+      prompt: options => options.ok.callback(null, { form: { elements: { namedItem: () => ({ value: name }) } } }),
+      confirm: async () => true,
+    },
+  } };
+  const { Builder } = await import('../scripts/main.mjs');
+  const makeBuilder = () => new Builder({
+    querySelector: selector => selector === '[data-saved]' ? { value: 'Old draft' } : {},
+    querySelectorAll: () => [],
+    setAttribute() {},
+    removeAttribute() {},
+  });
+  const check = (builder, value, checked) => builder.change({
+    dataset: { field: 'party' }, closest: () => null, value, checked,
+  });
+  const choose = (builder, value) => builder.change({ dataset: { field: 'party-preset' }, value });
+  const memberIds = builder => builder.participants.party.map(p => p.id);
+
+  storage.set(key, JSON.stringify([{
+    ...makeBuilder().state, name: 'Old draft', plan: [row(soldier)], min: 6, max: 8, tracker: true,
+  }]));
+  let builder = makeBuilder();
+  await builder.act('init');
+  await builder.act('party-preference', { difficulty: 'hard', damage: ['ice'] });
+  await check(builder, ally.uuid, true);
+  await builder.act('save-party');
+  await check(builder, hero.uuid, false);
+  await check(builder, ally.uuid, false);
+  await check(builder, other.uuid, true);
+  await builder.act('party-preference', { difficulty: 'easy', damage: ['fire'] });
+  name = 'South';
+  await builder.act('save-party');
+  assert.deepEqual(memberIds(builder), [other.uuid]);
+  assert.equal(builder.budget.level, 9);
+  assert.deepEqual(builder.partyPresets.map(p => p.name), ['North', 'South']);
+
+  builder = makeBuilder();
+  assert.equal(builder.partyName, 'South');
+  assert.deepEqual(memberIds(builder), [other.uuid]);
+  assert.deepEqual([builder.state.difficulty, builder.state.damage], ['easy', ['fire']]);
+  await choose(builder, 'North');
+  assert.deepEqual(memberIds(builder), [hero.uuid, ally.uuid]);
+  assert.equal(builder.budget.target, 3);
+  assert.deepEqual([builder.state.difficulty, builder.state.damage], ['hard', ['ice']]);
+
+  const originalLevel = canvas.level;
+  canvas.level = { id: 'lower', name: 'Lower' };
+  builder = makeBuilder();
+  await builder.act('init');
+  assert.equal(builder.partyName, 'North');
+  assert.deepEqual(memberIds(builder), [hero.uuid]);
+  assert.match(builder.root.innerHTML, /Unavailable · Scene\.s\.Token\.ally/);
+  canvas.level = originalLevel;
+  await builder.act('refresh');
+  assert.deepEqual(memberIds(builder), [hero.uuid, ally.uuid]);
+  assert.deepEqual([builder.state.difficulty, builder.state.damage], ['hard', ['ice']]);
+
+  const snapshot = builder.readDrafts()[0];
+  const backup = {
+    module: ID, version: 1, world: game.world.id,
+    parties: { presets: [{ name: 'South', members: [hero.uuid] }, { name: 'East', members: [hero.uuid], damage: ['bolt'] }] },
+    drafts: [snapshot, { ...snapshot, name: 'Imported draft', hidden: false, tracker: true }],
+  };
+  await builder.act('import', { text: async () => JSON.stringify(backup) });
+  assert.equal(builder.partyPresets.find(p => p.name === 'South').members[0], other.uuid);
+  assert.deepEqual(builder.partyPresets.find(p => p.name === 'East').damage, ['bolt']);
+  const restored = builder.saved.find(d => d.name === 'Imported draft');
+  assert.deepEqual([restored.hidden, restored.tracker], [true, false]);
+
+  await builder.act('delete-party');
+  assert.deepEqual(memberIds(builder), [hero.uuid, ally.uuid]);
+  assert.deepEqual(builder.partyPresets.map(p => p.name), ['South', 'East']);
+  await builder.act('load');
+  assert.deepEqual(memberIds(builder), [hero.uuid]);
+  assert.equal(builder.state.min, 6);
+  assert.equal(builder.state.tracker, false);
+  await check(builder, hero.uuid, false);
+  assert.deepEqual(memberIds(makeBuilder()), []);
+  game.user.id = 'gm-b';
+  assert.deepEqual(memberIds(makeBuilder()), [hero.uuid]);
+  assert.equal(makeBuilder().partyPresets.length, 0);
+
+  const sidebarButtons = [];
+  const directory = {
+    ownerDocument: { createElement: () => ({}) },
+    querySelector: selector => selector === '.mk-fu-open' ? sidebarButtons[0] : null,
+    prepend: button => sidebarButtons.push(button),
+  };
+  const renderDirectory = hooks.get('renderActorDirectory');
+  game.user.isGM = false;
+  renderDirectory(null, directory);
+  assert.equal(sidebarButtons.length, 0);
+  game.user.isGM = true;
+  renderDirectory(null, directory);
+  renderDirectory(null, directory);
+  assert.equal(sidebarButtons.length, 1);
+  assert.match(sidebarButtons[0].innerHTML, /Encounter Builder/);
+  sidebarButtons[0].onclick();
+  assert.equal(opened, true);
+  assert.equal(hooks.has('projectfu.getSystemControlTools'), false);
+});
+
+test('backup validation rejects malformed and cross-world saves before merging', () => {
+  const backup = {
+    module: ID, version: 1, world: 'here',
+    parties: { presets: [{ name: 'North', members: ['Actor.hero'] }] }, drafts: [],
+  };
+  assert.throws(() => parseBackup(JSON.stringify(backup), 'away'), /different world/);
+  assert.throws(() => parseBackup(JSON.stringify({ ...backup, drafts: [{ name: 'Bad draft' }] }), 'here'), /invalid encounter/);
+  const parsed = parseBackup(JSON.stringify(backup), 'here');
+  assert.deepEqual(parsed.parties.presets[0].damage, []);
+  const existing = [{ name: 'North', members: ['Actor.local'] }];
+  assert.deepEqual(mergeNamed(existing, parsed.parties.presets), existing);
+});
+
 test('GM gate, cancellation, stale sources, changed scenes and existing combats prevent writes', async t => {
   const { calls, source, args } = await mockWorld(t);
   game.user.isGM = false;
@@ -257,6 +423,89 @@ test('V14 deploys on the viewed level, ignores occupancy below and prepares Proj
   assert.deepEqual([token.level, token.elevation, token.x, token.y], ['upper', 10, 400, 300]);
   assert.equal(calls[0][1].system.rank.replacedSoldiers, 2);
   assert.deepEqual(calls[3][1].map(c => [c.sceneId, c.tokenId]), [['s', 'pc'], ['s', 't0']]);
+});
+
+test('map preview flags bad anchors, places at the reviewed coordinates, and rejects new obstructions', async t => {
+  const { args, calls } = await mockWorld(t, 14);
+  await assert.rejects(previewPlacement(args.plan, args.index, { x: 10, y: 10 }), /outside/);
+  const blocked = await previewPlacement(args.plan, args.index, { x: 120, y: 120 });
+  assert.equal(blocked.blocked, true);
+  const point = { x: 210, y: 310 };
+  const preview = await previewPlacement(args.plan, args.index, point);
+  assert.deepEqual(preview.markers, [{ x: 200, y: 300, width: 100, height: 100 }]);
+  assert.deepEqual(calls, []);
+  const tokens = canvas.scene.tokens.contents;
+  await assert.rejects(deploy({ ...args, preview, confirm: async () => {
+    tokens.push({ x: 200, y: 300, width: 1, height: 1, level: canvas.level });
+    return true;
+  } }), /previewed positions/);
+  assert.deepEqual(calls, []);
+  tokens.pop();
+  assert.equal(await deploy({ ...args, preview }), true);
+  const [token] = calls.find(([type]) => type === 'Token')[1];
+  assert.deepEqual([token.x, token.y, token.level], [200, 300, 'upper']);
+});
+
+test('map markers move with the camera, allow point picking and release their canvas hooks', async t => {
+  const { args } = await mockWorld(t, 14);
+  const placement = await previewPlacement(args.plan, args.index, { x: 210, y: 310 });
+  const listeners = new Map();
+  const rect = { left: 10, top: 20, width: 1000, height: 800 };
+  class Element extends EventTarget {
+    style = {};
+    children = [];
+    classList = new Set();
+    constructor() { super(); this.classList.remove = this.classList.delete; }
+    setAttribute() {}
+    append(child) { this.children.push(child); }
+    remove() { this.removed = true; }
+  }
+  globalThis.document = {
+    body: new Element(),
+    getElementById: () => ({ getBoundingClientRect: () => rect }),
+    createElement: () => new Element(),
+  };
+  globalThis.Hooks = { on: (hook, handler) => listeners.set(hook, handler), off: hook => listeners.delete(hook) };
+  t.after(() => { delete globalThis.document; delete globalThis.Hooks; });
+  const windowEvents = new EventTarget();
+  window.addEventListener = (...params) => windowEvents.addEventListener(...params);
+  let pan = 0;
+  canvas.clientCoordinatesFromCanvas = ({ x, y }) => ({ x: x + pan, y });
+  let picked;
+  const view = new MapPreview(placement, args.plan, point => { picked = point; }, () => view.close());
+  assert.equal(view.markers[0].style.left, '190px');
+  pan = 40;
+  listeners.get('canvasPan')();
+  assert.equal(view.markers[0].style.left, '230px');
+  view.pickPoint();
+  view.element.dispatchEvent(Object.assign(new Event('click'), { clientX: 140, clientY: 210 }));
+  assert.deepEqual(picked, { x: 140, y: 210 });
+  assert.equal(view.element.classList.has('mk-picking'), false);
+  canvas.level = { id: 'lower' };
+  listeners.get('canvasPan')();
+  assert.equal(view.element.removed, true);
+  assert.equal(listeners.size, 0);
+});
+
+test('tracker diagnostics identify missing, duplicate, nonfriendly and wrong-floor participants', async t => {
+  await mockWorld(t, 14);
+  const [hero] = canvas.scene.tokens.contents;
+  canvas.scene.tokens.contents.push(
+    { ...hero, id: 'hero-copy' },
+    { ...hero, id: 'downstairs', actorId: 'below', level: 'lower' },
+    { ...hero, id: 'enemy', actorId: 'unfriendly', disposition: -1 },
+  );
+  assert.deepEqual(trackerIssues([
+    { id: 'Actor.hero', name: 'Hero' },
+    { id: 'Actor.absent', name: 'Absent' },
+    { id: 'Actor.below', name: 'Below' },
+    { id: 'Actor.unfriendly', name: 'Unfriendly' },
+  ]), [
+    'Hero: multiple friendly tokens. Select one and refresh.',
+    'Absent: no token on this scene.',
+    'Below: token is on a different floor.',
+    'Unfriendly: no friendly token on the viewed floor.',
+  ]);
 });
 
 test('V14 cancels if the GM changes levels, a friendly token switches floors or there is no viewed level', async t => {

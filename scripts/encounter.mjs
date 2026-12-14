@@ -78,42 +78,97 @@ export function variants(list, promote, limit) {
 
 const pick = (list, rng) => list[Math.floor(rng() * list.length)];
 
-export function generate(list, target, style, promote, rng = Math.random) {
-  if (!Number.isInteger(target) || target < 1) throw new Error('This budget has no enemy turns. Choose another difficulty.');
-  const pool = variants(list, promote, target);
-  const soldiers = pool.filter(x => x.rank === 'soldier');
-  const fill = n => Array.from({ length: n }, () => ({ ...pick(soldiers, rng) }));
-  if (style === 'soldiers' && soldiers.length) return fill(target);
-  if (style === 'solo') {
-    const solo = pool.filter(x => x.rank === 'champion' && x.cost === target);
-    if (solo.length) return [pick(solo, rng)];
+function shuffled(list, rng) {
+  const result = [...list];
+  for (let i = result.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [result[i], result[j]] = [result[j], result[i]];
   }
-  if (style === 'boss' && soldiers.length) {
-    const leads = pool.filter(x => x.rank !== 'soldier' && x.cost < target);
-    if (leads.length) {
-      const lead = pick(leads, rng);
-      return [lead, ...fill(target - lead.cost)];
+  return result;
+}
+
+function distinctMixed(pool, target, used, rng) {
+  const groups = Map.groupBy(pool.filter(entry => !used.has(entry.uuid)), entry => entry.uuid);
+  let totals = new Map([[0, []]]);
+  for (const group of shuffled(groups.values(), rng)) {
+    // Extend only the totals from earlier Actor sources; at most one variant from this source can enter a total.
+    const next = new Map(totals);
+    for (const entry of shuffled(group, rng)) {
+      for (const [spent, plan] of totals) {
+        const sum = spent + entry.cost;
+        if (sum <= target && !next.has(sum)) next.set(sum, [...plan, entry]);
+      }
+    }
+    if (next.has(target)) return next.get(target);
+    totals = next;
+  }
+  return totals.get(target);
+}
+
+export function generate(list, target, style, promote, rng = Math.random, { locked = [], preferVariety = false } = {}) {
+  if (!Number.isInteger(target) || target < 1) throw new Error('This budget has no enemy turns. Choose another difficulty.');
+  const remaining = target - locked.reduce((sum, entry) => sum + entry.cost, 0);
+  if (remaining < 0) throw new Error('Locked enemies exceed the target budget.');
+  const pool = variants(list, promote, remaining);
+  const soldiers = pool.filter(x => x.rank === 'soldier');
+  const used = new Set(locked.map(x => x.uuid));
+  const choose = (options, preferNative = false) => {
+    const unused = preferVariety ? options.filter(x => !used.has(x.uuid)) : [];
+    const choices = unused.length ? unused : options;
+    const native = preferNative ? choices.filter(x => !x.skills.length) : [];
+    const chosen = pick(native.length && rng() < 0.7 ? native : choices, rng);
+    used.add(chosen.uuid);
+    return { ...chosen, skills: [...chosen.skills] };
+  };
+  const fill = n => Array.from({ length: n }, () => choose(soldiers));
+  const bosses = locked.filter(x => x.rank !== 'soldier');
+  if (style === 'soldiers' && !bosses.length && (!remaining || soldiers.length)) {
+    return [...locked, ...fill(remaining)];
+  }
+  if (style === 'solo') {
+    if (locked.length === 1 && locked[0].rank === 'champion' && !remaining) return [...locked];
+    const solo = pool.filter(x => x.rank === 'champion' && x.cost === remaining);
+    if (!locked.length && solo.length) return [choose(solo)];
+  }
+  if (style === 'boss') {
+    const hasSoldier = locked.length > bosses.length;
+    if (bosses.length === 1 && (!remaining ? hasSoldier : soldiers.length)) {
+      return [...locked, ...fill(remaining)];
+    }
+    const leads = pool.filter(x => x.rank !== 'soldier' &&
+      (x.cost === remaining ? hasSoldier : soldiers.length));
+    if (!bosses.length && leads.length) {
+      const unusedSoldiers = new Set(soldiers.filter(x => !used.has(x.uuid)).map(x => x.uuid));
+      const distinctLeads = preferVariety ? leads.filter(x => !used.has(x.uuid) &&
+        unusedSoldiers.size - Number(unusedSoldiers.has(x.uuid)) >= remaining - x.cost) : [];
+      const lead = choose(distinctLeads.length ? distinctLeads : leads);
+      return [...locked, lead, ...fill(remaining - lead.cost)];
     }
   }
   if (style === 'mixed') {
+    if (preferVariety) {
+      const unique = distinctMixed(pool, remaining, used, rng);
+      if (unique) return [...locked, ...unique];
+    }
     // Work backwards from reachable totals so sparse libraries cannot strand the last turn.
     const costs = [...new Set(pool.map(x => x.cost))];
     const possible = [true];
-    for (let n = 1; n <= target; n++) possible[n] = costs.some(c => possible[n - c]);
-    if (possible[target]) {
-      const rows = [];
-      for (let n = target; n > 0;) {
+    for (let n = 1; n <= remaining; n++) possible[n] = costs.some(c => possible[n - c]);
+    if (possible[remaining]) {
+      const rows = [...locked];
+      for (let n = remaining; n > 0;) {
         const choices = pool.filter(x => possible[n - x.cost] && (rows.length === 0 || x.rank !== 'champion'));
         const options = choices.length ? choices : pool.filter(x => possible[n - x.cost]);
-        const native = options.filter(x => !x.skills.length);
-        const chosen = pick(native.length && rng() < 0.7 ? native : options, rng);
-        rows.push({ ...chosen, skills: [...chosen.skills] });
+        const chosen = choose(options, true);
+        rows.push(chosen);
         n -= chosen.cost;
       }
       return rows;
     }
   }
-  throw new Error('No exact match. Broaden the filters, change composition or enable Soldier promotions (Champion limit 6).');
+  throw new Error(locked.length
+    ? 'No exact match with these locks. Unlock an enemy, broaden the filters, or change the composition.'
+    : 'No exact match. Broaden the filters, change composition or enable Soldier promotions (Champion limit 6).');
 }
 
 export function reviewRow(p, entry) {
