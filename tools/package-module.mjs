@@ -13,6 +13,7 @@ if (tag && tag !== `v${manifest.version}`) {
 const files = [
   'module.json',
   manifest.readme,
+  'CHANGELOG.md',
   ...manifest.esmodules,
   ...manifest.styles,
   'scripts/encounter.mjs',

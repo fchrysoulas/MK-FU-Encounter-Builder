@@ -4,6 +4,8 @@ Version 0.2.1 is a GM tool for Foundry VTT 13 and 14. It uses
 [Project FU](https://foundryvtt.com/packages/projectfu) Actors and ranks.
 Supply your own NPC Actors. No additional modules or services are required.
 
+See the [changelog](./CHANGELOG.md) for version history.
+
 | Foundry VTT | Project FU target | Placement |
 | --- | --- | --- |
 | 13 (13.351 reference) | 4.16.2 or later 4.x | Viewed scene |
@@ -164,10 +166,11 @@ and styles. Tests and development files are not included. The script uses
 Windows' built-in `tar.exe`, or `zip` on macOS and Linux.
 
 For a GitHub release, update both `version` and the version in `download` in
-`module.json`. Push a tag matching that version (for example, `v0.2.1`).
-The release workflow runs the tests and publishes the manifest and ZIP as
-release assets. Keep the `manifest` URL stable for updates. Both assets must
-be downloadable without signing into GitHub for Foundry's installer.
+`module.json` and add a matching version heading to the changelog. Push a tag
+matching that version (for example, `v0.2.1`). The release workflow runs the
+tests and publishes the manifest and ZIP with that version's release notes.
+Keep the `manifest` URL stable for updates. Both assets must be downloadable
+without signing into GitHub for Foundry's installer.
 
 For an official Foundry listing, use the
 [Package Submission Form](https://foundryvtt.com/creators/submit/). When
