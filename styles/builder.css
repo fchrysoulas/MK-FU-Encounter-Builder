@@ -10,6 +10,12 @@
   pointer-events: none;
 }
 .mk-fu-preview.mk-picking { pointer-events: auto; cursor: crosshair; }
+.mk-fu-area-outline {
+  position: absolute;
+  box-sizing: border-box;
+  border: 2px dashed #ffda92;
+  background: #e6a23c18;
+}
 .mk-fu-preview span {
   position: absolute;
   display: grid;

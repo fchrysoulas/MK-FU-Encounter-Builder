@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import {
   ID, TYPES, partyBudget, profile, row, reviewRow, eligible, generate, assess,
 } from '../scripts/encounter.mjs';
-import { checkGM, copyData, deploy, destination, library, partyOptions, positions, previewPlacement, trackerIssues } from '../scripts/foundry.mjs';
+import { checkGM, copyData, deploy, destination, library, monsterArea, partyOptions, positions, previewPlacement, trackerIssues } from '../scripts/foundry.mjs';
 import { mergeNamed, parseBackup } from '../scripts/saves.mjs';
 import { MapPreview } from '../scripts/preview.mjs';
 
@@ -446,7 +446,37 @@ test('map preview flags bad anchors, places at the reviewed coordinates, and rej
   assert.deepEqual([token.x, token.y, token.level], [200, 300, 'upper']);
 });
 
-test('map markers move with the camera, allow point picking and release their canvas hooks', async t => {
+test('monster areas snap to the map grid and constrain preview, multi-cell tokens and deployment', async t => {
+  const { args, calls } = await mockWorld(t, 14);
+  const map = canvas.scene;
+  map.dimensions.sceneRect = { x: 100, y: 100, width: 400, height: 400 };
+  const area = monsterArea(map, { x: 480, y: 390 }, { x: 220, y: 210 });
+  assert.deepEqual(area, { x: 200, y: 200, width: 300, height: 200 });
+  assert.throws(() => monsterArea(map, { x: 90, y: 220 }, { x: 350, y: 310 }), /padding/);
+
+  const spots = positions(map, [{ width: 1, height: 1 }, { width: 2, height: 2 }],
+    { x: 355, y: 250 }, canvas.level, area);
+  assert.deepEqual(spots, [{ x: 200, y: 200 }, { x: 300, y: 200 }]);
+  const tight = { x: 200, y: 200, width: 100, height: 100 };
+  assert.throws(() => positions(map, [{ width: 2, height: 1 }], tight, canvas.level, tight), /monster area/);
+  await assert.rejects(previewPlacement(args.plan, args.index, { x: 180, y: 225 }, area), /marked monster area/);
+
+  canvas.canvasCoordinatesFromClient = () => ({ x: NaN, y: NaN });
+  const preview = await previewPlacement(args.plan, args.index, undefined, tight);
+  assert.deepEqual(preview.markers, [{ x: 200, y: 200, width: 100, height: 100 }]);
+  const tokens = map.tokens.contents;
+  await assert.rejects(deploy({ ...args, preview, confirm: async () => {
+    tokens.push({ x: 200, y: 200, width: 1, height: 1, level: canvas.level });
+    return true;
+  } }), /monster area/);
+  assert.deepEqual(calls, []);
+  tokens.pop();
+  await deploy({ ...args, preview });
+  const [token] = calls.find(([type]) => type === 'Token')[1];
+  assert.deepEqual([token.x, token.y, token.level], [200, 200, 'upper']);
+});
+
+test('map markers move with the camera, and the two-corner picker remembers floor-specific areas', async t => {
   const { args } = await mockWorld(t, 14);
   const placement = await previewPlacement(args.plan, args.index, { x: 210, y: 310 });
   const listeners = new Map();
@@ -485,6 +515,46 @@ test('map markers move with the camera, allow point picking and release their ca
   listeners.get('canvasPan')();
   assert.equal(view.element.removed, true);
   assert.equal(listeners.size, 0);
+
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const storage = new Map();
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true, value: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+  });
+  t.after(() => {
+    if (descriptor) Object.defineProperty(globalThis, 'localStorage', descriptor);
+    else delete globalThis.localStorage;
+  });
+  game.world = { id: 'preview-world' };
+  game.user.id = 'gm';
+  game.packs.contents = [];
+  const { Builder } = await import('../scripts/main.mjs');
+  const makeBuilder = () => new Builder({
+    querySelector: () => ({}), querySelectorAll: () => [], setAttribute() {}, removeAttribute() {},
+  });
+  const builder = makeBuilder();
+  await builder.act('init');
+  await builder.act('set-area');
+  const click = (element, clientX, clientY) =>
+    element.dispatchEvent(Object.assign(new Event('click'), { clientX, clientY }));
+  const picker = builder.areaView.element;
+  click(picker, 210, 210);
+  assert.equal(storage.size, 0);
+  click(picker, 390, 390);
+  const savedArea = { x: 200, y: 200, width: 200, height: 200 };
+  assert.deepEqual(builder.areaView.placement.outline, savedArea);
+  assert.equal(builder.areaView.outline.style.width, '200px');
+  await builder.act('set-area');
+  click(builder.areaView.element, 310, 310);
+  windowEvents.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Escape' }));
+  assert.deepEqual(builder.areaView.placement.outline, savedArea);
+  builder.clearAreaView();
+  const reopened = makeBuilder();
+  await reopened.act('init');
+  assert.deepEqual(reopened.areaView.placement.outline, savedArea);
+  canvas.level = { id: 'elsewhere' };
+  reopened.restoreArea();
+  assert.equal(reopened.areaView, null);
 });
 
 test('tracker diagnostics identify missing, duplicate, nonfriendly and wrong-floor participants', async t => {

@@ -15,6 +15,13 @@ export function destination() {
   return level ? canvas.scene.name + ' · ' + level.name : canvas.scene.name;
 }
 
+export function placementContext() {
+  const scene = canvas.scene;
+  const level = viewedLevel();
+  if (!canvas.ready || !scene || (game.release?.generation >= 14 && !level?.id)) return null;
+  return { scene, levelId: level?.id };
+}
+
 function onLevel(token, level) {
   if (!level) return true;
   const id = token.level?.id ?? token.level ?? token._source?.level;
@@ -65,11 +72,55 @@ export async function library(sources) {
   return profiles.sort((a, b) => a.level - b.level || a.name.localeCompare(b.name));
 }
 
-// Use the viewed map's playable bounds, respecting existing and multi-cell tokens.
-export function positions(scene, sizes, center, level = null) {
-  const { sceneX, sceneY, sceneWidth, sceneHeight, size } = scene.dimensions;
-  const cols = Math.floor(sceneWidth / size);
-  const rows = Math.floor(sceneHeight / size);
+function sceneBounds(scene) {
+  const { sceneRect, sceneX, sceneY, sceneWidth, sceneHeight, size } = scene.dimensions ?? {};
+  const { x, y, width, height } = sceneRect ?? { x: sceneX, y: sceneY, width: sceneWidth, height: sceneHeight };
+  if (![x, y, width, height, size].every(Number.isFinite) || width <= 0 || height <= 0 || size <= 0) {
+    throw new Error('The scene has no usable map or grid dimensions.');
+  }
+  return { x, y, width, height, size };
+}
+
+function inside(area, point) {
+  return Number.isFinite(point?.x) && Number.isFinite(point?.y) &&
+    point.x >= area.x && point.x < area.x + area.width && point.y >= area.y && point.y < area.y + area.height;
+}
+
+function placementBounds(bounds, area) {
+  if (!area) return bounds;
+  if (!inside(bounds, area) || !Number.isFinite(area.width) || !Number.isFinite(area.height) ||
+      area.width <= 0 || area.height <= 0 ||
+      area.x + area.width > bounds.x + bounds.width || area.y + area.height > bounds.y + bounds.height) {
+    throw new Error('The saved monster area no longer fits this map. Set it again.');
+  }
+  return area;
+}
+
+export function monsterArea(scene, first, second) {
+  const bounds = sceneBounds(scene);
+  if (!inside(bounds, first) || !inside(bounds, second)) {
+    throw new Error('Set both corners inside the playable map, not in the surrounding padding.');
+  }
+  const { x, y, width, height, size } = bounds;
+  const snap = (value, origin) => origin + Math.floor((value - origin) / size) * size;
+  const left = snap(Math.min(first.x, second.x), x);
+  const top = snap(Math.min(first.y, second.y), y);
+  const right = Math.min(x + width, snap(Math.max(first.x, second.x), x) + size);
+  const bottom = Math.min(y + height, snap(Math.max(first.y, second.y), y) + size);
+  return { x: left, y: top, width: right - left, height: bottom - top };
+}
+
+// Keep token footprints inside the chosen area (or the playable map for callers without an area).
+export function positions(scene, sizes, center, level = null, area = null) {
+  const bounds = sceneBounds(scene);
+  const limit = placementBounds(bounds, area);
+  const { size } = bounds;
+  const sceneX = bounds.x + Math.ceil((limit.x - bounds.x) / size) * size;
+  const sceneY = bounds.y + Math.ceil((limit.y - bounds.y) / size) * size;
+  const right = limit.x + limit.width;
+  const bottom = limit.y + limit.height;
+  const cols = Math.floor((right - sceneX) / size);
+  const rows = Math.floor((bottom - sceneY) / size);
   const occupied = scene.tokens.contents.filter(t => onLevel(t, level)).map(t => ({
     x: t.x, y: t.y, w: t.width * size, h: t.height * size,
   }));
@@ -87,17 +138,26 @@ export function positions(scene, sizes, center, level = null) {
       }
     }
   }
-  return sizes.map(({ width, height }) => {
-    const w = Math.max(1, width) * size;
-    const h = Math.max(1, height) * size;
+  const footprints = sizes.map(({ width, height }, index) => ({
+    w: Math.max(1, width) * size, h: Math.max(1, height) * size, index,
+  }));
+  // Fit larger tokens first in a tight zone, but keep the markers in roster order.
+  if (area) footprints.sort((a, b) => b.w * b.h - a.w * a.h);
+  const result = [];
+  for (const { w, h, index } of footprints) {
     for (const { x, y } of cells()) {
-      if (x + w > sceneX + sceneWidth || y + h > sceneY + sceneHeight) continue;
+      if (x + w > right || y + h > bottom) continue;
       if (occupied.some(t => x < t.x + t.w && x + w > t.x && y < t.y + t.h && y + h > t.y)) continue;
       occupied.push({ x, y, w, h });
-      return { x, y };
+      result[index] = { x, y };
+      break;
     }
-    throw new Error('No free space for this formation on the viewed scene.');
-  });
+    if (!result[index]) {
+      throw new Error(area ? 'Not enough free space in the monster area. Set a larger area or clear occupied tiles.'
+        : 'No free space for this formation on the viewed scene.');
+    }
+  }
+  return result;
 }
 
 export function copyData(actor, entry) {
@@ -189,40 +249,41 @@ async function formationSources(plan, index) {
 const centerPoint = () => canvas.canvasCoordinatesFromClient({ x: window.innerWidth / 2, y: window.innerHeight / 2 });
 const formationKey = plan => JSON.stringify(plan.map(e => [e.uuid, e.rank, e.cost, e.skills]));
 
-function formation(scene, level, point, sizes) {
-  const spots = positions(scene, sizes, point, level);
+function formation(scene, level, point, sizes, area) {
+  const { size } = sceneBounds(scene);
+  const spots = positions(scene, sizes, point, level, area);
   return spots.map(({ x, y }, i) => ({
-    x, y, width: Math.max(1, sizes[i].width) * scene.dimensions.size,
-    height: Math.max(1, sizes[i].height) * scene.dimensions.size,
+    x, y, width: Math.max(1, sizes[i].width) * size,
+    height: Math.max(1, sizes[i].height) * size,
   }));
 }
 
 export function previewIsCurrent(preview, plan) {
-  return !!preview && canvas.ready && canvas.scene === preview.scene &&
-    viewedLevel()?.id === preview.levelId && formationKey(plan) === preview.planKey;
+  const context = placementContext();
+  return !!preview && !!context && context.scene === preview.scene &&
+    context.levelId === preview.levelId && (plan == null || formationKey(plan) === preview.planKey);
 }
 
-export async function previewPlacement(plan, index, point) {
+export async function previewPlacement(plan, index, point, area = null) {
   checkGM();
   const scene = canvas.scene;
   const level = viewedLevel();
   checkScene(scene, false, level);
-  const { sceneX, sceneY, sceneWidth, sceneHeight, size } = scene.dimensions;
-  const viewportCenter = centerPoint();
-  const center = point ?? {
-    x: Math.max(sceneX, Math.min(sceneX + sceneWidth - 1, viewportCenter.x)),
-    y: Math.max(sceneY, Math.min(sceneY + sceneHeight - 1, viewportCenter.y)),
-  };
-  if (!Number.isFinite(center.x) || !Number.isFinite(center.y) || center.x < sceneX || center.y < sceneY ||
-      center.x >= sceneX + sceneWidth || center.y >= sceneY + sceneHeight) {
-    throw new Error('The placement point is outside the playable map.');
-  }
+  const bounds = sceneBounds(scene);
+  const limit = placementBounds(bounds, area);
+  const viewportCenter = area || point ? null : centerPoint();
+  const center = point ?? (inside(limit, viewportCenter) ? viewportCenter
+    : { x: limit.x + limit.width / 2, y: limit.y + limit.height / 2 });
+  if (!inside(limit, center)) throw new Error(area
+    ? 'Click inside the marked monster area to move the preview.'
+    : 'The placement point is outside the playable map.');
   const sources = await formationSources(plan, index);
   checkScene(scene, false, level);
-  const markers = formation(scene, level, center, plan.map(e => sources.get(e.uuid).prototypeToken));
-  const blocked = markers[0].x !== sceneX + Math.floor((center.x - sceneX) / size) * size ||
-    markers[0].y !== sceneY + Math.floor((center.y - sceneY) / size) * size;
-  return { scene, levelId: level?.id, planKey: formationKey(plan), point: center, markers, blocked };
+  const markers = formation(scene, level, center, plan.map(e => sources.get(e.uuid).prototypeToken), area);
+  const { x, y, size } = bounds;
+  const blocked = markers[0].x !== x + Math.floor((center.x - x) / size) * size ||
+    markers[0].y !== y + Math.floor((center.y - y) / size) * size;
+  return { scene, levelId: level?.id, planKey: formationKey(plan), point: center, markers, blocked, area };
 }
 
 // Confirm only after the actual source documents, scene and participants are known.
@@ -244,7 +305,7 @@ export async function deploy({ plan, index, party, hidden, tracker, confirm, pre
   const point = preview?.point ?? centerPoint();
   const currentFormation = () => {
     checkScene(scene, tracker, level);
-    const markers = formation(scene, level, point, plan.map(e => sources.get(e.uuid).prototypeToken));
+    const markers = formation(scene, level, point, plan.map(e => sources.get(e.uuid).prototypeToken), preview?.area);
     if (preview && JSON.stringify(markers) !== JSON.stringify(preview.markers)) {
       throw new Error('The previewed positions or token sizes changed. Update the preview before placing.');
     }

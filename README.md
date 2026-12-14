@@ -48,10 +48,15 @@ filters are tool choices based on the Fabula Ultima Core Rulebook 1.1
 
 ## Place tokens
 
-On V14, select the intended scene level first. Choose **Preview placement**
-to see numbered positions in roster order. **Move preview** lets you click
-a new anchor; Escape cancels picking. **Review & place** requires a matching
-budget and current preview. Cancelling creates nothing.
+On V14, select the intended scene level first. Choose **Set monster area**
+and click opposite corners inside the map. The dashed outline snaps to the
+grid, and the area is remembered in this browser for the current GM, scene,
+and floor. Use **Redraw area** to replace it.
+
+Choose **Preview placement** to see numbered positions inside the area.
+**Move preview** lets you pick a different spot within it; Escape cancels
+picking. A creature's entire token must fit. **Review & place** requires a
+matching budget and current preview. Cancelling creates nothing.
 
 - Placement checks map bounds and token occupancy. Check walls, terrain,
   and hex alignment yourself. Enemies are hostile, unlinked, and hidden by
@@ -67,8 +72,8 @@ budget and current preview. Cancelling creates nothing.
 
 In a disposable world, save two parties with different preferences and
 reopen the builder to verify restoration. Lock an Elite in a four-turn
-encounter, reroll the rest, and round-trip a backup. Move a preview and
-cancel, then confirm that no documents were created. Place hidden tokens
+encounter, reroll the rest, and round-trip a backup. Set a monster area, move
+a preview within it and cancel, then confirm that no documents were created. Place hidden tokens
 with tracker enabled; check that the source Actor is unchanged and the
 tracker is at round zero. On V14, repeat on an upper level.
 

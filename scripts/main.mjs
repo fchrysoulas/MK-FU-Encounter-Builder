@@ -1,5 +1,8 @@
 import { ID, TYPES, partyBudget, rankName, eligible, row, generate, variants, assess } from './encounter.mjs';
-import { checkGM, partyOptions, library, deploy, destination, previewPlacement, previewIsCurrent, trackerIssues } from './foundry.mjs';
+import {
+  checkGM, partyOptions, library, deploy, destination, monsterArea, placementContext,
+  previewPlacement, previewIsCurrent, trackerIssues,
+} from './foundry.mjs';
 import { MapPreview } from './preview.mjs';
 import { mergeNamed, parseBackup, partyPreferences, readPartyStore } from './saves.mjs';
 
@@ -148,6 +151,38 @@ export class Builder {
     this.mapPreview = null;
   }
 
+  clearAreaView() {
+    this.areaView?.close();
+    this.areaView = null;
+    this.areaPicking = false;
+  }
+
+  areaKey({ scene, levelId }) {
+    return `${this.key}.monster-area.${scene.id}.${levelId ?? 'scene'}`;
+  }
+
+  showArea(context, outline) {
+    this.clearAreaView();
+    this.areaView = new MapPreview({ ...context, outline, markers: [] }, null, null, () => {
+      this.clearAreaView();
+      if (!this.busy && !this.closed) this.draw();
+    });
+  }
+
+  restoreArea() {
+    const context = placementContext();
+    if (previewIsCurrent(this.areaView?.placement)) return;
+    this.clearAreaView();
+    if (!context) return;
+    try {
+      const area = JSON.parse(localStorage.getItem(this.areaKey(context)) ?? 'null');
+      if (area && [area.x, area.y, area.width, area.height].every(Number.isFinite) &&
+          area.width > 0 && area.height > 0) this.showArea(context, area);
+    } catch (error) {
+      console.warn(ID, error);
+    }
+  }
+
   async importBackup(file) {
     const backup = parseBackup(await file.text(), game.world.id);
     const current = readPartyStore(localStorage, this.partyKey);
@@ -245,6 +280,8 @@ export class Builder {
       const selected = this.root.querySelector('[data-saved]')?.value;
       switch (cmd) {
         case 'init':
+          this.restoreArea();
+          // Also load the current library and party on first open.
         case 'refresh':
           message = await this.refresh(s) || this.storageError || this.partyStorageError || '';
           break;
@@ -374,8 +411,46 @@ export class Builder {
         case 'import':
           message = await this.importBackup(arg);
           break;
+        case 'set-area': {
+          const context = placementContext();
+          if (!context) throw new Error('View the intended scene and floor first.');
+          this.clearPreview();
+          const outline = previewIsCurrent(this.areaView?.placement) ? this.areaView.placement.outline : null;
+          this.showArea(context, outline);
+          this.areaPicking = true;
+          this.areaView.pickArea(
+            (first, second) => this.act('save-area', { context, first, second }),
+            () => this.draw('Click the opposite corner of the monster area.'),
+            () => {
+              this.areaPicking = false;
+              if (!outline) this.clearAreaView();
+              this.draw('Cancelled. The monster area was not changed.');
+            },
+          );
+          message = 'Click two opposite corners of the monster area. Press Escape to cancel.';
+          break;
+        }
+        case 'save-area': {
+          this.areaPicking = false;
+          const { context, first, second } = arg;
+          if (!previewIsCurrent(context)) throw new Error('The scene or floor changed. Set the area again.');
+          const area = monsterArea(context.scene, first, second);
+          this.showArea(context, area);
+          message = 'Monster area set. Use Preview placement to arrange the creatures inside it.';
+          try {
+            localStorage.setItem(this.areaKey(context), JSON.stringify(area));
+          } catch (error) {
+            console.warn(ID, error);
+            message = 'Monster area set for this session, but browser storage is unavailable.';
+          }
+          break;
+        }
         case 'preview': {
-          const placement = await previewPlacement(s.plan, this.index, arg);
+          const view = this.areaView?.placement;
+          if (this.areaPicking || !previewIsCurrent(view) || !view.outline) {
+            throw new Error('Set the monster area on this scene first.');
+          }
+          const placement = await previewPlacement(s.plan, this.index, arg, view.outline);
           if (this.closed) break;
           this.clearPreview();
           this.mapPreview = new MapPreview(placement, s.plan, point => this.act('preview', point), () => {
@@ -383,7 +458,7 @@ export class Builder {
             if (!this.busy) this.draw('Scene or level changed. Preview placement again.');
           });
           message = placement.blocked
-            ? 'The chosen spot is occupied or too close to the map edge. Preview shows the nearest fit.'
+            ? 'The chosen spot is occupied or too close to the area edge. Preview shows the nearest fit inside it.'
             : 'Preview only. Check the marked positions for walls and terrain before confirming.';
           break;
         }
@@ -392,12 +467,14 @@ export class Builder {
           break;
         case 'move-preview':
           this.mapPreview?.pickPoint();
-          message = 'Click the map to move the preview. Press Escape to cancel picking.';
+          message = 'Click inside the monster area to move the preview. Press Escape to cancel picking.';
           break;
         case 'deploy': {
           const { party } = this.participants;
           const preview = this.mapPreview?.placement;
-          if (!previewIsCurrent(preview, s.plan)) throw new Error('Preview placement on the intended scene first.');
+          if (!previewIsCurrent(preview, s.plan) || !preview.area || preview.area !== this.areaView?.placement.outline) {
+            throw new Error('Preview placement inside the current monster area first.');
+          }
           this.mapPreview.cancelPicking();
           if (s.tracker && party.length !== s.party.length) throw new Error('Remove unavailable participants or disable tracker setup.');
           const live = partyOptions();
@@ -441,7 +518,10 @@ export class Builder {
 
   draw(message = '') {
     const s = this.state;
-    if (this.mapPreview && !previewIsCurrent(this.mapPreview.placement, s.plan)) this.clearPreview();
+    const view = this.areaView?.placement;
+    const area = previewIsCurrent(view) ? view.outline : null;
+    if (this.mapPreview && (!previewIsCurrent(this.mapPreview.placement, s.plan) ||
+        this.mapPreview.placement.area !== area)) this.clearPreview();
     const { party } = this.participants;
     const available = new Set(party.map(p => p.id));
     const unavailable = s.party.filter(id => !available.has(id));
@@ -563,10 +643,11 @@ export class Builder {
         ${tick('hidden', 'on', 'Hidden enemies', s.hidden)}
         ${tick('tracker', 'on', 'Prepare tracker', s.tracker)}
         <small class="mk-grow">${esc(destination())}</small>
+        <button data-cmd="set-area" ${disabled(!placementContext())}>${icon('vector-square')} ${area ? 'Redraw area' : 'Set monster area'}</button>
         ${this.mapPreview
           ? `<button data-cmd="move-preview">Move preview</button>
              <button data-cmd="clear-preview" title="Clear preview" aria-label="Clear preview">${icon('xmark')}</button>`
-          : `<button data-cmd="preview" ${disabled(!s.plan.length)}>${icon('map-pin')} Preview placement</button>`}
+          : `<button data-cmd="preview" ${disabled(!area || this.areaPicking || !s.plan.length)}>${icon('map-pin')} Preview placement</button>`}
         <button data-cmd="deploy" class="mk-primary" ${disabled(!ready || !this.mapPreview || trackerBlocks.length)}>Review &amp; place</button>
       </footer>`;
     this.catalog();
@@ -601,6 +682,7 @@ class EncounterWindow extends foundry.applications.api.ApplicationV2 {
     if (this.builder) {
       this.builder.closed = true;
       this.builder.clearPreview();
+      this.builder.clearAreaView();
     }
     return super._onClose(options);
   }
@@ -619,6 +701,13 @@ function openBuilder() {
 
 Hooks.once('init', () => {
   game.modules.get(ID).api = { open: openBuilder };
+});
+
+Hooks.on('canvasReady', () => {
+  const builder = app?.builder;
+  if (!builder || builder.closed) return;
+  builder.restoreArea();
+  if (!builder.busy) builder.draw();
 });
 
 Hooks.on('renderActorDirectory', (_app, html) => {

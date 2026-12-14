@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- Added a reusable monster placement area per scene and floor. Preview and deployment keep all enemy tokens inside the marked rectangle.
+
 ## 0.3.0
 
 - Added saved party profiles with remembered rosters, damage types, and difficulty. Open the builder from the Actors sidebar.
