@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import {
   ID, TYPES, partyBudget, profile, row, reviewRow, eligible, generate, assess,
-} from '../encounter.mjs';
-import { checkGM, copyData, deploy, destination, library, partyOptions, positions } from '../foundry.mjs';
+} from '../scripts/encounter.mjs';
+import { checkGM, copyData, deploy, destination, library, partyOptions, positions } from '../scripts/foundry.mjs';
 
 const npc = (id, rank = 'soldier', replacedSoldiers = 1, level = 5) => ({
   id, uuid: 'Actor.' + id, type: 'npc', name: 'Foe ' + id, folder: { name: 'Woods' },
@@ -30,7 +30,11 @@ test('standalone module manifest and entry points agree', async () => {
   assert.deepEqual(pkg.compatibility, { minimum: '13', verified: '14', maximum: '14' });
   assert.equal(pkg.relationships.systems[0].id, 'projectfu');
   assert.deepEqual(pkg.relationships.systems[0].compatibility, { minimum: '4.16.2', verified: '5.0.1' });
-  for (const file of [...pkg.esmodules, ...pkg.styles]) assert.ok((await readFile(new URL(file, dir))).length);
+  assert.equal(pkg.manifest, `${pkg.url}/releases/latest/download/module.json`);
+  assert.equal(pkg.download, `${pkg.url}/releases/download/v${pkg.version}/${pkg.id}.zip`);
+  for (const file of [...pkg.esmodules, ...pkg.styles, pkg.readme]) {
+    assert.ok((await readFile(new URL(file, dir))).length);
+  }
 });
 
 test('highest PC sets PL and full-turn allies change only the budget', () => {

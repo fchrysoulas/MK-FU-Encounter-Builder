@@ -1,6 +1,6 @@
 # MK · Fabula Ultima Encounter Builder
 
-Version 0.2.0 is a standalone GM tool for Foundry VTT 13 and 14. It uses
+Version 0.2.1 is a GM tool for Foundry VTT 13 and 14. It uses
 [Project FU](https://foundryvtt.com/packages/projectfu) Actors and ranks.
 Supply your own NPC Actors. No additional modules or services are required.
 
@@ -12,26 +12,35 @@ Supply your own NPC Actors. No additional modules or services are required.
 Both use the same ZIP. The implementation was checked against the published
 APIs and simulated worlds. Verify it in a test world before using it in play.
 
-## Install locally
+## Install
 
-1. Choose **Code → Download ZIP** in this repository. Close Foundry, extract
-   the archive, and rename the extracted folder to `mk-fu-encounter-builder`.
-   Put it in the Foundry user data directory under `Data/modules`. Check that
-   the manifest is at `Data/modules/mk-fu-encounter-builder/module.json`.
-   For a Git checkout, use the same folder name.
-2. Restart Foundry. As GM, open a Project FU world, go to **Game Settings →
-   Manage Modules**, enable **MK • Fabula Ultima Encounter Builder** and save.
-3. Open **Actors → Encounter Builder** or use the dice icon in Project FU's
-   controls by the player list. An optional Script macro can open the same window.
+Once a public release is available, open **Add-on Modules → Install Module**
+in Foundry Setup and paste this **Manifest URL**:
+
+```text
+https://github.com/fchrysoulas/MK-FU-Encounter-Builder/releases/latest/download/module.json
+```
+
+For manual installation, download `mk-fu-encounter-builder.zip` from
+[Releases](https://github.com/fchrysoulas/MK-FU-Encounter-Builder/releases),
+not GitHub's automatically generated source archive. Close Foundry and extract
+the ZIP contents into a folder named `mk-fu-encounter-builder` under the Foundry
+user data directory's `Data/modules`. Check that the manifest is at
+`Data/modules/mk-fu-encounter-builder/module.json`.
+
+As GM, open a Project FU world, go to **Game Settings → Manage Modules**,
+enable **MK • Fabula Ultima Encounter Builder**, and save. Open **Actors →
+Encounter Builder** or use the dice icon in Project FU's controls by the player
+list. An optional Script macro can open the same window.
 
 ```js
 game.modules.get("mk-fu-encounter-builder").api.open()
 ```
 
-For an update from 0.1.0, close Foundry and replace the old module folder
-with the renamed folder from the new archive. The local draft key and
-format are unchanged. Updating the module does not upgrade Foundry, Project FU
-or world data. A manifest URL for remote updates would require separate hosting.
+If you installed an older version without a manifest URL, install it from
+the URL above or replace the old module folder while Foundry is closed. The
+local draft key and format are unchanged. Updating the module does not upgrade
+Foundry, Project FU, or world data.
 
 ## Prepare a fight
 
@@ -100,9 +109,9 @@ number of Actor copies and tracker choice. Cancelling leaves the world alone.
 
 ## Rules and implementation boundaries
 
-The module uses Fabula Ultima Core Rulebook 1.1, `source-fu-core-1-1`,
-`Books/Fabula Ultima/Fabula-Ultima-Core-Rulebook.pdf`. Printed and one-based
-PDF pages are listed separately. The book is a design reference only.
+The module uses the Fabula Ultima Core Rulebook 1.1 as a design reference.
+Printed and one-based PDF pages are listed separately. The module does not
+include the rulebook, NPC compendiums, or artwork.
 
 | Reference | Printed | PDF | Use |
 | --- | --- | --- | --- |
@@ -146,3 +155,25 @@ then verify the placed tokens and tracker use the party on that level.
 Run `node --test` from the repository root with Node.js 24 or later. No npm
 install is needed. The tests use synthetic game data. For a live check, follow
 the first-use steps above in a disposable world.
+
+## Release
+
+Run `node tools/package-module.mjs` to build a local
+`mk-fu-encounter-builder.zip`. Its root contains the manifest, README, scripts,
+and styles. Tests and development files are not included. The script uses
+Windows' built-in `tar.exe`, or `zip` on macOS and Linux.
+
+For a GitHub release, update both `version` and the version in `download` in
+`module.json`. Push a tag matching that version (for example, `v0.2.1`).
+The release workflow runs the tests and publishes the manifest and ZIP as
+release assets. Keep the `manifest` URL stable for updates. Both assets must
+be downloadable without signing into GitHub for Foundry's installer.
+
+For an official Foundry listing, use the
+[Package Submission Form](https://foundryvtt.com/creators/submit/). When
+[registering a version](https://foundryvtt.com/article/package-management/),
+use the tagged release's manifest URL, ending in
+`/releases/download/v0.2.1/module.json` for this version. The author handles
+submission and attestation under Foundry's
+[package-development license](https://foundryvtt.com/article/license/#license-for-package-development)
+and [AI Content Policy](https://foundryvtt.com/article/ai-policy/).
