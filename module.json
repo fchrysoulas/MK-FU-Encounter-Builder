@@ -1,0 +1,34 @@
+{
+  "id": "mk-fu-encounter-builder",
+  "title": "MK • Fabula Ultima Encounter Builder",
+  "description": "GM encounter planning, rank promotion and reviewed scene deployment for Project FU.",
+  "version": "0.2.0",
+  "authors": [
+    {
+      "name": "MK"
+    }
+  ],
+  "compatibility": {
+    "minimum": "13",
+    "verified": "14",
+    "maximum": "14"
+  },
+  "relationships": {
+    "systems": [
+      {
+        "id": "projectfu",
+        "type": "system",
+        "compatibility": {
+          "minimum": "4.16.2",
+          "verified": "5.0.1"
+        }
+      }
+    ]
+  },
+  "esmodules": [
+    "main.mjs"
+  ],
+  "styles": [
+    "builder.css"
+  ]
+}
