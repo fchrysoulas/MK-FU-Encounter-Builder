@@ -2,7 +2,7 @@
   "id": "mk-fu-encounter-builder",
   "title": "MK • Fabula Ultima Encounter Builder",
   "description": "GM encounter planning, rank promotion and reviewed scene deployment for Project FU.",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "authors": [
     {
       "name": "Mikrokouneli"
@@ -33,7 +33,7 @@
   ],
   "url": "https://github.com/fchrysoulas/MK-FU-Encounter-Builder",
   "manifest": "https://github.com/fchrysoulas/MK-FU-Encounter-Builder/releases/latest/download/module.json",
-  "download": "https://github.com/fchrysoulas/MK-FU-Encounter-Builder/releases/download/v0.3.1/mk-fu-encounter-builder.zip",
+  "download": "https://github.com/fchrysoulas/MK-FU-Encounter-Builder/releases/download/v0.3.2/mk-fu-encounter-builder.zip",
   "readme": "README.md",
   "bugs": "https://github.com/fchrysoulas/MK-FU-Encounter-Builder/issues",
   "changelog": "https://github.com/fchrysoulas/MK-FU-Encounter-Builder/releases"

@@ -4,9 +4,8 @@ import { readFile } from 'node:fs/promises';
 import {
   ID, TYPES, partyBudget, profile, row, reviewRow, eligible, generate, assess,
 } from '../scripts/encounter.mjs';
-import { checkGM, copyData, deploy, destination, library, monsterArea, partyOptions, positions, previewPlacement, trackerIssues } from '../scripts/foundry.mjs';
+import { checkGM, copyData, deploy, library, monsterArea, partyOptions, positions, trackerIssues } from '../scripts/foundry.mjs';
 import { mergeNamed, parseBackup } from '../scripts/saves.mjs';
-import { MapPreview } from '../scripts/preview.mjs';
 
 const npc = (id, rank = 'soldier', replacedSoldiers = 1, level = 5) => ({
   id, uuid: 'Actor.' + id, type: 'npc', name: 'Foe ' + id, folder: { name: 'Woods' },
@@ -191,8 +190,8 @@ async function mockWorld(t, generation = 13) {
   assert.deepEqual(people.initial, [hero.uuid]);
   const index = new Map((await library(['world'])).map(p => [p.uuid, p]));
   const args = {
-    plan: [row(soldier, 'elite', 2)], index, party: people.pcs, hidden: true, tracker: true,
-    confirm: async () => true,
+    plan: [row(soldier, 'elite', 2)], index, party: people.pcs, tracker: true,
+    area: { x: 100, y: 100, width: 400, height: 400 },
   };
   return { calls, source, args };
 }
@@ -294,7 +293,7 @@ test('named parties, the latest roster, and older drafts survive reopening the b
   assert.equal(builder.partyPresets.find(p => p.name === 'South').members[0], other.uuid);
   assert.deepEqual(builder.partyPresets.find(p => p.name === 'East').damage, ['bolt']);
   const restored = builder.saved.find(d => d.name === 'Imported draft');
-  assert.deepEqual([restored.hidden, restored.tracker], [true, false]);
+  assert.deepEqual([restored.hidden, restored.tracker], [undefined, false]);
 
   await builder.act('delete-party');
   assert.deepEqual(memberIds(builder), [hero.uuid, ally.uuid]);
@@ -342,27 +341,30 @@ test('backup validation rejects malformed and cross-world saves before merging',
   assert.deepEqual(mergeNamed(existing, parsed.parties.presets), existing);
 });
 
-test('GM gate, cancellation, stale sources, changed scenes and existing combats prevent writes', async t => {
+test('GM gate, missing area, stale sources, changed scenes and existing combats prevent writes', async t => {
   const { calls, source, args } = await mockWorld(t);
   game.user.isGM = false;
   assert.throws(checkGM, /GM/);
   await assert.rejects(deploy(args), /GM/);
   game.user.isGM = true;
-  assert.equal(await deploy({ ...args, confirm: async () => false }), false);
+  await assert.rejects(deploy({ ...args, area: null }), /monster area/);
   game.combat = { id: 'other' };
   await assert.rejects(deploy(args), /already/);
   game.combat = null;
   const original = canvas.scene;
-  await assert.rejects(deploy({ ...args, confirm: async () => { canvas.scene = scene(); return true; } }), /scene/);
+  const resolveSource = foundry.utils.fromUuid;
+  foundry.utils.fromUuid = async id => { canvas.scene = scene(); return resolveSource(id); };
+  await assert.rejects(deploy(args), /scene/);
+  foundry.utils.fromUuid = resolveSource;
   canvas.scene = original;
   source.system.level.value = 6;
   await assert.rejects(deploy(args), /changed/);
   assert.deepEqual(calls, []);
 });
 
-test('confirmed placement creates hidden hostile unlinked tokens and an unstarted tracker with PCs', async t => {
+test('direct placement always creates hidden hostile unlinked tokens and an unstarted tracker with PCs', async t => {
   const { calls, args } = await mockWorld(t);
-  assert.equal(await deploy(args), true);
+  assert.equal(await deploy({ ...args, hidden: false }), true);
   assert.deepEqual(calls.map(c => c[0]), ['Actor', 'Token', 'Combat', 'Combatant']);
   const token = calls[1][1][0];
   assert.deepEqual([token.actorLink, token.hidden, token.disposition], [false, true, -1]);
@@ -414,40 +416,16 @@ test('V14 deploys on the viewed level, ignores occupancy below and prepares Proj
   source.pack = 'extras';
   const [p] = await library(['extras']);
   args.index = new Map([[p.uuid, p]]);
-  canvas.scene.tokens.contents.push({ x: 400, y: 300, width: 1, height: 1, level: 'lower' });
-  let prompt;
-  args.confirm = async name => { prompt = name; return true; };
+  canvas.scene.tokens.contents.push({ x: 300, y: 300, width: 1, height: 1, level: 'lower' });
   assert.equal(await deploy(args), true);
-  assert.equal(prompt, 'Synthetic · Gallery');
   const token = calls[1][1][0];
-  assert.deepEqual([token.level, token.elevation, token.x, token.y], ['upper', 10, 400, 300]);
+  assert.deepEqual([token.level, token.elevation, token.x, token.y], ['upper', 10, 300, 300]);
   assert.equal(calls[0][1].system.rank.replacedSoldiers, 2);
   assert.deepEqual(calls[3][1].map(c => [c.sceneId, c.tokenId]), [['s', 'pc'], ['s', 't0']]);
 });
 
-test('map preview flags bad anchors, places at the reviewed coordinates, and rejects new obstructions', async t => {
-  const { args, calls } = await mockWorld(t, 14);
-  await assert.rejects(previewPlacement(args.plan, args.index, { x: 10, y: 10 }), /outside/);
-  const blocked = await previewPlacement(args.plan, args.index, { x: 120, y: 120 });
-  assert.equal(blocked.blocked, true);
-  const point = { x: 210, y: 310 };
-  const preview = await previewPlacement(args.plan, args.index, point);
-  assert.deepEqual(preview.markers, [{ x: 200, y: 300, width: 100, height: 100 }]);
-  assert.deepEqual(calls, []);
-  const tokens = canvas.scene.tokens.contents;
-  await assert.rejects(deploy({ ...args, preview, confirm: async () => {
-    tokens.push({ x: 200, y: 300, width: 1, height: 1, level: canvas.level });
-    return true;
-  } }), /previewed positions/);
-  assert.deepEqual(calls, []);
-  tokens.pop();
-  assert.equal(await deploy({ ...args, preview }), true);
-  const [token] = calls.find(([type]) => type === 'Token')[1];
-  assert.deepEqual([token.x, token.y, token.level], [200, 300, 'upper']);
-});
-
-test('monster areas snap to the map grid and constrain preview, multi-cell tokens and deployment', async t => {
-  const { args, calls } = await mockWorld(t, 14);
+test('monster areas fit only token bases, including fractional and multi-cell bases', async t => {
+  const { args, calls, source } = await mockWorld(t, 14);
   const map = canvas.scene;
   map.dimensions.sceneRect = { x: 100, y: 100, width: 400, height: 400 };
   const area = monsterArea(map, { x: 480, y: 390 }, { x: 220, y: 210 });
@@ -459,26 +437,45 @@ test('monster areas snap to the map grid and constrain preview, multi-cell token
   assert.deepEqual(spots, [{ x: 200, y: 200 }, { x: 300, y: 200 }]);
   const tight = { x: 200, y: 200, width: 100, height: 100 };
   assert.throws(() => positions(map, [{ width: 2, height: 1 }], tight, canvas.level, tight), /monster area/);
-  await assert.rejects(previewPlacement(args.plan, args.index, { x: 180, y: 225 }, area), /marked monster area/);
-
-  canvas.canvasCoordinatesFromClient = () => ({ x: NaN, y: NaN });
-  const preview = await previewPlacement(args.plan, args.index, undefined, tight);
-  assert.deepEqual(preview.markers, [{ x: 200, y: 200, width: 100, height: 100 }]);
+  const small = { width: 0.5, height: 0.5, texture: { scaleX: 4, scaleY: 4 } };
+  const fractional = positions(map, [small, small], { x: 250, y: 250 }, canvas.level, tight);
+  assert.deepEqual(fractional, [{ x: 250, y: 250 }, { x: 200, y: 200 }]);
   const tokens = map.tokens.contents;
-  await assert.rejects(deploy({ ...args, preview, confirm: async () => {
-    tokens.push({ x: 200, y: 200, width: 1, height: 1, level: canvas.level });
-    return true;
-  } }), /monster area/);
+  tokens.push({ x: 200, y: 200, width: 1, height: 1, level: canvas.level });
+  await assert.rejects(deploy({ ...args, area: tight }), /monster area/);
   assert.deepEqual(calls, []);
   tokens.pop();
-  await deploy({ ...args, preview });
+
+  source.prototypeToken = { ...source.prototypeToken, ...small };
+  const copied = CONFIG.Actor.documentClass.create;
+  CONFIG.Actor.documentClass.create = async data => {
+    const actor = await copied(data);
+    actor.getTokenDocument = async opts => ({
+      getSize: () => ({ width: 50, height: 50 }),
+      toObject: () => ({ ...opts, ...small, actorId: 'clone' }),
+    });
+    return actor;
+  };
+  await deploy({ ...args, area: tight });
   const [token] = calls.find(([type]) => type === 'Token')[1];
-  assert.deepEqual([token.x, token.y, token.level], [200, 200, 'upper']);
+  assert.deepEqual([token.x, token.y, token.level, token.hidden], [250, 250, 'upper', true]);
+  assert.equal(token.texture.scaleX, 4);
 });
 
-test('map markers move with the camera, and the two-corner picker remembers floor-specific areas', async t => {
-  const { args } = await mockWorld(t, 14);
-  const placement = await previewPlacement(args.plan, args.index, { x: 210, y: 310 });
+test('direct placement rolls back a token if a creation hook moves its base outside the area', async t => {
+  const { args, calls } = await mockWorld(t, 14);
+  const create = canvas.scene.createEmbeddedDocuments;
+  canvas.scene.createEmbeddedDocuments = async (...params) => {
+    const tokens = await create(...params);
+    tokens[0].x += 50;
+    return tokens;
+  };
+  await assert.rejects(deploy({ ...args, area: { x: 200, y: 200, width: 100, height: 100 } }), /base moved outside/);
+  assert.deepEqual(calls.map(c => c[0]), ['Actor', 'Token', 'undo Token', 'undo Actor']);
+});
+
+test('the area picker remembers each floor and the only placement action creates hidden tokens directly', async t => {
+  const { calls } = await mockWorld(t, 14);
   const listeners = new Map();
   const rect = { left: 10, top: 20, width: 1000, height: 800 };
   class Element extends EventTarget {
@@ -501,20 +498,6 @@ test('map markers move with the camera, and the two-corner picker remembers floo
   window.addEventListener = (...params) => windowEvents.addEventListener(...params);
   let pan = 0;
   canvas.clientCoordinatesFromCanvas = ({ x, y }) => ({ x: x + pan, y });
-  let picked;
-  const view = new MapPreview(placement, args.plan, point => { picked = point; }, () => view.close());
-  assert.equal(view.markers[0].style.left, '190px');
-  pan = 40;
-  listeners.get('canvasPan')();
-  assert.equal(view.markers[0].style.left, '230px');
-  view.pickPoint();
-  view.element.dispatchEvent(Object.assign(new Event('click'), { clientX: 140, clientY: 210 }));
-  assert.deepEqual(picked, { x: 140, y: 210 });
-  assert.equal(view.element.classList.has('mk-picking'), false);
-  canvas.level = { id: 'lower' };
-  listeners.get('canvasPan')();
-  assert.equal(view.element.removed, true);
-  assert.equal(listeners.size, 0);
 
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   const storage = new Map();
@@ -525,7 +508,7 @@ test('map markers move with the camera, and the two-corner picker remembers floo
     if (descriptor) Object.defineProperty(globalThis, 'localStorage', descriptor);
     else delete globalThis.localStorage;
   });
-  game.world = { id: 'preview-world' };
+  game.world = { id: 'area-world' };
   game.user.id = 'gm';
   game.packs.contents = [];
   const { Builder } = await import('../scripts/main.mjs');
@@ -544,6 +527,9 @@ test('map markers move with the camera, and the two-corner picker remembers floo
   const savedArea = { x: 200, y: 200, width: 200, height: 200 };
   assert.deepEqual(builder.areaView.placement.outline, savedArea);
   assert.equal(builder.areaView.outline.style.width, '200px');
+  pan = 40;
+  listeners.get('canvasPan')();
+  assert.equal(builder.areaView.outline.style.left, '230px');
   await builder.act('set-area');
   click(builder.areaView.element, 310, 310);
   windowEvents.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Escape' }));
@@ -552,9 +538,21 @@ test('map markers move with the camera, and the two-corner picker remembers floo
   const reopened = makeBuilder();
   await reopened.act('init');
   assert.deepEqual(reopened.areaView.placement.outline, savedArea);
+  reopened.state.plan = [row(soldier, 'elite', 2)];
+  reopened.state.difficulty = 'hard';
+  reopened.draw();
+  assert.match(reopened.root.innerHTML, />Place<\/button>/);
+  assert.doesNotMatch(reopened.root.innerHTML, /Preview placement|Review &amp; place|data-field="hidden"/);
+  reopened.ask = () => assert.fail('Place must not open a confirmation dialog.');
+  await reopened.act('deploy');
+  const [token] = calls.find(([type]) => type === 'Token')[1];
+  assert.deepEqual([token.x, token.y, token.hidden], [300, 300, true]);
+  const view = reopened.areaView;
   canvas.level = { id: 'elsewhere' };
-  reopened.restoreArea();
+  listeners.get('canvasPan')();
   assert.equal(reopened.areaView, null);
+  assert.equal(view.element.removed, true);
+  assert.equal(listeners.size, 0);
 });
 
 test('tracker diagnostics identify missing, duplicate, nonfriendly and wrong-floor participants', async t => {
@@ -581,9 +579,12 @@ test('tracker diagnostics identify missing, duplicate, nonfriendly and wrong-flo
 test('V14 cancels if the GM changes levels, a friendly token switches floors or there is no viewed level', async t => {
   const { args, calls } = await mockWorld(t, 14);
   const original = canvas.level;
-  await assert.rejects(deploy({ ...args, confirm: async () => { canvas.level = { id: 'lower' }; return true; } }), /level changed/);
+  const resolveSource = foundry.utils.fromUuid;
+  foundry.utils.fromUuid = async id => { canvas.level = { id: 'lower' }; return resolveSource(id); };
+  await assert.rejects(deploy(args), /level changed/);
   canvas.level = original;
-  await assert.rejects(deploy({ ...args, confirm: async () => { canvas.scene.tokens.get('pc').level = 'lower'; return true; } }), /friendly token/);
+  foundry.utils.fromUuid = async id => { canvas.scene.tokens.get('pc').level = 'lower'; return resolveSource(id); };
+  await assert.rejects(deploy(args), /friendly token/);
   canvas.level = null;
   await assert.rejects(deploy(args), /unavailable/);
   assert.deepEqual(calls, []);
@@ -599,7 +600,6 @@ test('V14 handles a floor without a finite bottom and rolls back wrong-level pla
     docs[0].level = 'wrong';
     return docs;
   };
-  assert.equal(destination(), 'Synthetic · Gallery');
   await assert.rejects(deploy(args), /intended level/);
   assert.equal(calls[1][1][0].elevation, -5);
   assert.deepEqual(calls.map(c => c[0]), ['Actor', 'Token', 'undo Token', 'undo Actor']);

@@ -3,28 +3,18 @@
   width: auto;
   margin: 4px 8px;
 }
-.mk-fu-preview {
+.mk-fu-area-view {
   position: fixed;
   z-index: 1;
   overflow: hidden;
   pointer-events: none;
 }
-.mk-fu-preview.mk-picking { pointer-events: auto; cursor: crosshair; }
+.mk-fu-area-view.mk-picking { pointer-events: auto; cursor: crosshair; }
 .mk-fu-area-outline {
   position: absolute;
   box-sizing: border-box;
   border: 2px dashed #ffda92;
   background: #e6a23c18;
-}
-.mk-fu-preview span {
-  position: absolute;
-  display: grid;
-  place-items: center;
-  box-sizing: border-box;
-  border: 2px solid #83dfc8;
-  background: #102b30a8;
-  color: #edf2f2;
-  font-weight: bold;
 }
 .mk-fu-window {
   min-width: min(740px, 96vw);

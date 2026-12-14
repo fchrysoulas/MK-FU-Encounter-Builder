@@ -40,7 +40,7 @@ function readDraft(draft) {
   return {
     name, min, max, query, style, party, species, sources, plan,
     ...partyPreferences(draft), promote: draft.promote === true, preferVariety: draft.preferVariety === true,
-    hidden: true, tracker: false,
+    tracker: false,
   };
 }
 

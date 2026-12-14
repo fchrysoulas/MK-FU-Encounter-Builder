@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+- Place monsters directly with one click, always hidden from players. The marked area fits token bases rather than artwork, with no placement preview or review dialog.
+
 ## 0.3.1
 
 - Added a reusable monster placement area per scene and floor. Preview and deployment keep all enemy tokens inside the marked rectangle.

@@ -14,8 +14,8 @@ and saved drafts continue to recognize it.
 - [scripts/main.mjs](./scripts/main.mjs): Foundry entry point, builder UI, and
   local drafts. Styles are in [styles/](./styles).
 
-Keep world document writes behind GM checks and explicit placement confirmation.
-Recheck the destination after confirmation, including the viewed level on V14.
+Keep world document writes behind GM checks and the explicit **Place** action.
+Recheck the destination before writes, including the viewed level on V14.
 Preserve source Actors; on failure, roll back only documents created by that
 placement. Keep existing local drafts readable when changing the draft format.
 

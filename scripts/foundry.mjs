@@ -22,6 +22,11 @@ export function placementContext() {
   return { scene, levelId: level?.id };
 }
 
+export function isPlacementContextCurrent(context) {
+  const current = placementContext();
+  return !!context && !!current && current.scene === context.scene && current.levelId === context.levelId;
+}
+
 function onLevel(token, level) {
   if (!level) return true;
   const id = token.level?.id ?? token.level ?? token._source?.level;
@@ -110,6 +115,17 @@ export function monsterArea(scene, first, second) {
   return { x: left, y: top, width: right - left, height: bottom - top };
 }
 
+function baseFootprint(token, gridSize) {
+  // Foundry's document size describes the base, not the scaled or offset artwork.
+  const pixels = token.getSize?.();
+  const w = pixels?.width ?? (token.width ?? 1) * gridSize;
+  const h = pixels?.height ?? (token.height ?? 1) * gridSize;
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+    throw new Error('A token has an invalid base size. Check its prototype token dimensions.');
+  }
+  return { w, h };
+}
+
 // Keep token footprints inside the chosen area (or the playable map for callers without an area).
 export function positions(scene, sizes, center, level = null, area = null) {
   const bounds = sceneBounds(scene);
@@ -119,33 +135,35 @@ export function positions(scene, sizes, center, level = null, area = null) {
   const sceneY = bounds.y + Math.ceil((limit.y - bounds.y) / size) * size;
   const right = limit.x + limit.width;
   const bottom = limit.y + limit.height;
-  const cols = Math.floor((right - sceneX) / size);
-  const rows = Math.floor((bottom - sceneY) / size);
   const occupied = scene.tokens.contents.filter(t => onLevel(t, level)).map(t => ({
-    x: t.x, y: t.y, w: t.width * size, h: t.height * size,
+    x: t.x, y: t.y, ...baseFootprint(t, size),
   }));
-  const startX = Math.max(0, Math.min(cols - 1, Math.floor((center.x - sceneX) / size)));
-  const startY = Math.max(0, Math.min(rows - 1, Math.floor((center.y - sceneY) / size)));
-  function* cells() {
+  function* cells(w, h) {
+    // Keep normal tokens on grid steps and allow sub-grid bases to share a square.
+    const stepX = Math.max(1, size / Math.max(1, Math.floor(size / w)));
+    const stepY = Math.max(1, size / Math.max(1, Math.floor(size / h)));
+    const cols = Math.floor((right - sceneX - w) / stepX) + 1;
+    const rows = Math.floor((bottom - sceneY - h) / stepY) + 1;
+    if (cols <= 0 || rows <= 0) return;
+    const startX = Math.max(0, Math.min(cols - 1, Math.floor((center.x - sceneX) / stepX)));
+    const startY = Math.max(0, Math.min(rows - 1, Math.floor((center.y - sceneY) / stepY)));
     for (let r = 0; r < Math.max(cols, rows); r++) {
       for (let dy = -r; dy <= r; dy++) {
         const y = startY + dy;
         if (y < 0 || y >= rows) continue;
         for (let dx = -r; dx <= r; dx += Math.abs(dy) === r ? 1 : r * 2) {
           const x = startX + dx;
-          if (x >= 0 && x < cols) yield { x: sceneX + x * size, y: sceneY + y * size };
+          if (x >= 0 && x < cols) yield { x: sceneX + x * stepX, y: sceneY + y * stepY };
         }
       }
     }
   }
-  const footprints = sizes.map(({ width, height }, index) => ({
-    w: Math.max(1, width) * size, h: Math.max(1, height) * size, index,
-  }));
-  // Fit larger tokens first in a tight zone, but keep the markers in roster order.
+  const footprints = sizes.map((token, index) => ({ ...baseFootprint(token, size), index }));
+  // Fit larger bases first in a tight zone, but keep the tokens in roster order.
   if (area) footprints.sort((a, b) => b.w * b.h - a.w * a.h);
   const result = [];
   for (const { w, h, index } of footprints) {
-    for (const { x, y } of cells()) {
+    for (const { x, y } of cells(w, h)) {
       if (x + w > right || y + h > bottom) continue;
       if (occupied.some(t => x < t.x + t.w && x + w > t.x && y < t.y + t.h && y + h > t.y)) continue;
       occupied.push({ x, y, w, h });
@@ -246,75 +264,26 @@ async function formationSources(plan, index) {
   return sources;
 }
 
-const centerPoint = () => canvas.canvasCoordinatesFromClient({ x: window.innerWidth / 2, y: window.innerHeight / 2 });
-const formationKey = plan => JSON.stringify(plan.map(e => [e.uuid, e.rank, e.cost, e.skills]));
-
-function formation(scene, level, point, sizes, area) {
-  const { size } = sceneBounds(scene);
-  const spots = positions(scene, sizes, point, level, area);
-  return spots.map(({ x, y }, i) => ({
-    x, y, width: Math.max(1, sizes[i].width) * size,
-    height: Math.max(1, sizes[i].height) * size,
-  }));
-}
-
-export function previewIsCurrent(preview, plan) {
-  const context = placementContext();
-  return !!preview && !!context && context.scene === preview.scene &&
-    context.levelId === preview.levelId && (plan == null || formationKey(plan) === preview.planKey);
-}
-
-export async function previewPlacement(plan, index, point, area = null) {
-  checkGM();
-  const scene = canvas.scene;
-  const level = viewedLevel();
-  checkScene(scene, false, level);
-  const bounds = sceneBounds(scene);
-  const limit = placementBounds(bounds, area);
-  const viewportCenter = area || point ? null : centerPoint();
-  const center = point ?? (inside(limit, viewportCenter) ? viewportCenter
-    : { x: limit.x + limit.width / 2, y: limit.y + limit.height / 2 });
-  if (!inside(limit, center)) throw new Error(area
-    ? 'Click inside the marked monster area to move the preview.'
-    : 'The placement point is outside the playable map.');
-  const sources = await formationSources(plan, index);
-  checkScene(scene, false, level);
-  const markers = formation(scene, level, center, plan.map(e => sources.get(e.uuid).prototypeToken), area);
-  const { x, y, size } = bounds;
-  const blocked = markers[0].x !== x + Math.floor((center.x - x) / size) * size ||
-    markers[0].y !== y + Math.floor((center.y - y) / size) * size;
-  return { scene, levelId: level?.id, planKey: formationKey(plan), point: center, markers, blocked, area };
-}
-
-// Confirm only after the actual source documents, scene and participants are known.
-export async function deploy({ plan, index, party, hidden, tracker, confirm, preview }) {
+// The GM's Place click is the write authorization. Revalidate after asynchronous preparation.
+export async function deploy({ plan, index, party, tracker, area }) {
   const scene = canvas.scene;
   const level = viewedLevel();
   checkScene(scene, tracker, level);
+  if (!area) throw new Error('Set the monster area on this scene first.');
   if (tracker) friendTokens(scene, party, level);
-  if (preview && !previewIsCurrent(preview, plan)) throw new Error('The preview no longer matches this scene or roster.');
   const sources = await formationSources(plan, index);
+  checkScene(scene, tracker, level);
+  if (tracker) friendTokens(scene, party, level);
+  const point = { x: area.x + area.width / 2, y: area.y + area.height / 2 };
+  positions(scene, plan.map(e => sources.get(e.uuid).prototypeToken), point, level, area);
   const copies = new Map();
   const keys = plan.map(entry => {
     const actor = sources.get(entry.uuid);
     if (!actor.pack && !entry.skills.length) return null;
-    const key = formationKey([entry]);
+    const key = JSON.stringify([entry.uuid, entry.rank, entry.cost, entry.skills]);
     if (!copies.has(key)) copies.set(key, copyData(actor, entry));
     return key;
   });
-  const point = preview?.point ?? centerPoint();
-  const currentFormation = () => {
-    checkScene(scene, tracker, level);
-    const markers = formation(scene, level, point, plan.map(e => sources.get(e.uuid).prototypeToken), preview?.area);
-    if (preview && JSON.stringify(markers) !== JSON.stringify(preview.markers)) {
-      throw new Error('The previewed positions or token sizes changed. Update the preview before placing.');
-    }
-    return markers;
-  };
-  currentFormation();
-  if (!(await confirm(destination(), copies.size))) return false;
-  const spots = currentFormation();
-  const friends = tracker ? friendTokens(scene, party, level) : [];
   const created = [];
   let placed = [];
   let combat;
@@ -325,27 +294,32 @@ export async function deploy({ plan, index, party, hidden, tracker, confirm, pre
       created.push(actor);
       copies.set(key, actor);
     }
-    const tokenData = await Promise.all(plan.map(async (entry, i) => {
+    const tokens = await Promise.all(plan.map((entry, i) => {
       const actor = copies.get(keys[i]) ?? sources.get(entry.uuid);
-      const { x, y } = spots[i];
-      const options = { x, y, actorLink: false, hidden, disposition: CONST.TOKEN_DISPOSITIONS.HOSTILE };
+      const options = { actorLink: false, hidden: true, disposition: CONST.TOKEN_DISPOSITIONS.HOSTILE };
       if (level) {
         options.level = level.id;
         const bottom = level.elevation.bottom;
         options.elevation = Number.isFinite(bottom) ? bottom : level.clampElevation(0);
       }
-      const token = await actor.getTokenDocument(options, { parent: scene });
-      return token.toObject();
+      return actor.getTokenDocument(options, { parent: scene });
     }));
-    if (preview) currentFormation();
-    else checkScene(scene, tracker, level);
+    checkScene(scene, tracker, level);
     if (tracker) friendTokens(scene, party, level);
+    const spots = positions(scene, tokens, point, level, area);
+    const tokenData = tokens.map((token, i) => ({ ...token.toObject(), ...spots[i], hidden: true }));
     placed = await scene.createEmbeddedDocuments('Token', tokenData);
     if (placed.length !== plan.length) throw new Error('Some tokens could not be placed.');
     checkScene(scene, tracker, level);
     if (placed.some(token => !onLevel(token, level))) throw new Error('Token placement on the intended level failed.');
+    if (placed.some(token => !token.hidden)) throw new Error('A token was not created hidden. Placement was cancelled.');
+    const { size } = sceneBounds(scene);
+    if (placed.some(token => {
+      const { w, h } = baseFootprint(token, size);
+      return !inside(area, token) || token.x + w > area.x + area.width || token.y + h > area.y + area.height;
+    })) throw new Error('A token base moved outside the monster area during creation.');
     if (tracker) {
-      friendTokens(scene, party, level);
+      const friends = friendTokens(scene, party, level);
       combat = await CONFIG.Combat.documentClass.create({ scene: scene.id, active: true });
       if (!combat) throw new Error('Tracker creation was cancelled.');
       const participants = [...friends, ...placed];

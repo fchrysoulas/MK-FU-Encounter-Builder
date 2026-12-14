@@ -1,9 +1,9 @@
 import { ID, TYPES, partyBudget, rankName, eligible, row, generate, variants, assess } from './encounter.mjs';
 import {
   checkGM, partyOptions, library, deploy, destination, monsterArea, placementContext,
-  previewPlacement, previewIsCurrent, trackerIssues,
+  isPlacementContextCurrent, trackerIssues,
 } from './foundry.mjs';
-import { MapPreview } from './preview.mjs';
+import { MonsterAreaView } from './area-view.mjs';
 import { mergeNamed, parseBackup, partyPreferences, readPartyStore } from './saves.mjs';
 
 const esc = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;')
@@ -57,7 +57,7 @@ function rosterCard(entry, i, p, source) {
 
 const defaults = () => ({
   difficulty: 'normal', style: 'mixed', promote: false, min: 5, max: 10, species: [], query: '',
-  sources: ['world'], damage: [], hidden: true, tracker: false, preferVariety: false, party: [], name: '', plan: [],
+  sources: ['world'], damage: [], tracker: false, preferVariety: false, party: [], name: '', plan: [],
 });
 
 export class Builder {
@@ -146,11 +146,6 @@ export class Builder {
     }
   }
 
-  clearPreview() {
-    this.mapPreview?.close();
-    this.mapPreview = null;
-  }
-
   clearAreaView() {
     this.areaView?.close();
     this.areaView = null;
@@ -163,7 +158,7 @@ export class Builder {
 
   showArea(context, outline) {
     this.clearAreaView();
-    this.areaView = new MapPreview({ ...context, outline, markers: [] }, null, null, () => {
+    this.areaView = new MonsterAreaView({ ...context, outline }, () => {
       this.clearAreaView();
       if (!this.busy && !this.closed) this.draw();
     });
@@ -171,7 +166,7 @@ export class Builder {
 
   restoreArea() {
     const context = placementContext();
-    if (previewIsCurrent(this.areaView?.placement)) return;
+    if (isPlacementContextCurrent(this.areaView?.placement)) return;
     this.clearAreaView();
     if (!context) return;
     try {
@@ -382,7 +377,9 @@ export class Builder {
         case 'load': {
           const draft = this.saved.find(d => d.name === selected);
           if (!draft) throw new Error('Select a saved encounter.');
-          message = await this.refresh({ ...defaults(), ...structuredClone(draft), hidden: true, tracker: false });
+          const settings = structuredClone(draft);
+          delete settings.hidden; // Older drafts could opt out of hidden placement.
+          message = await this.refresh({ ...defaults(), ...settings, tracker: false });
           this.partyName = '';
           this.savePartySelection();
           break;
@@ -414,8 +411,7 @@ export class Builder {
         case 'set-area': {
           const context = placementContext();
           if (!context) throw new Error('View the intended scene and floor first.');
-          this.clearPreview();
-          const outline = previewIsCurrent(this.areaView?.placement) ? this.areaView.placement.outline : null;
+          const outline = isPlacementContextCurrent(this.areaView?.placement) ? this.areaView.placement.outline : null;
           this.showArea(context, outline);
           this.areaPicking = true;
           this.areaView.pickArea(
@@ -433,10 +429,10 @@ export class Builder {
         case 'save-area': {
           this.areaPicking = false;
           const { context, first, second } = arg;
-          if (!previewIsCurrent(context)) throw new Error('The scene or floor changed. Set the area again.');
+          if (!isPlacementContextCurrent(context)) throw new Error('The scene or floor changed. Set the area again.');
           const area = monsterArea(context.scene, first, second);
           this.showArea(context, area);
-          message = 'Monster area set. Use Preview placement to arrange the creatures inside it.';
+          message = 'Monster area set. Place will add the creatures hidden inside it.';
           try {
             localStorage.setItem(this.areaKey(context), JSON.stringify(area));
           } catch (error) {
@@ -445,37 +441,12 @@ export class Builder {
           }
           break;
         }
-        case 'preview': {
-          const view = this.areaView?.placement;
-          if (this.areaPicking || !previewIsCurrent(view) || !view.outline) {
-            throw new Error('Set the monster area on this scene first.');
-          }
-          const placement = await previewPlacement(s.plan, this.index, arg, view.outline);
-          if (this.closed) break;
-          this.clearPreview();
-          this.mapPreview = new MapPreview(placement, s.plan, point => this.act('preview', point), () => {
-            this.clearPreview();
-            if (!this.busy) this.draw('Scene or level changed. Preview placement again.');
-          });
-          message = placement.blocked
-            ? 'The chosen spot is occupied or too close to the area edge. Preview shows the nearest fit inside it.'
-            : 'Preview only. Check the marked positions for walls and terrain before confirming.';
-          break;
-        }
-        case 'clear-preview':
-          this.clearPreview();
-          break;
-        case 'move-preview':
-          this.mapPreview?.pickPoint();
-          message = 'Click inside the monster area to move the preview. Press Escape to cancel picking.';
-          break;
         case 'deploy': {
           const { party } = this.participants;
-          const preview = this.mapPreview?.placement;
-          if (!previewIsCurrent(preview, s.plan) || !preview.area || preview.area !== this.areaView?.placement.outline) {
-            throw new Error('Preview placement inside the current monster area first.');
+          const view = this.areaView?.placement;
+          if (this.areaPicking || !isPlacementContextCurrent(view) || !view.outline) {
+            throw new Error('Set the monster area on this scene first.');
           }
-          this.mapPreview.cancelPicking();
           if (s.tracker && party.length !== s.party.length) throw new Error('Remove unavailable participants or disable tracker setup.');
           const live = partyOptions();
           const now = [...live.pcs, ...live.allies].filter(p => s.party.includes(p.id));
@@ -483,21 +454,12 @@ export class Builder {
           if (JSON.stringify(now.map(snapshot)) !== JSON.stringify(party.map(snapshot))) {
             throw new Error('Party or scene changed. Refresh and review the roster.');
           }
-          const report = assess(s.plan, this.index, this.budget, party, s.damage);
-          if (report.spent !== this.budget.target) throw new Error('Match the target budget before placing tokens.');
-          const placed = await deploy({
-            plan: s.plan, index: this.index, party, hidden: s.hidden, tracker: s.tracker, preview,
-            confirm: (scene, copies) => this.ask('Deploy encounter?', `
-              <p>Place <b>${s.plan.length} ${s.hidden ? 'hidden' : 'visible'} enemies</b> at the previewed positions on <b>${esc(scene)}</b>?</p>
-              <ol>${report.foes.map(p => `<li>${esc(p.name)} (${rankName(p)})</li>`).join('')}</ol>
-              <p>${copies} new GM-only [MK] Actor copies will remain in the world. Check the positions for terrain and walls.</p>
-              ${s.tracker ? `<p>Create an unstarted encounter with the enemies and ${party.map(p => esc(p.name)).join(', ')}. Project FU combatant hooks will run.</p>` : ''}
-              ${report.warnings.map(w => `<p>${esc(w)}</p>`).join('')}`),
-          });
-          if (placed) {
-            this.clearPreview();
-            message = 'Encounter placed' + (s.hidden ? ' with hidden enemies.' : '.') + ' Check positions before play.';
+          const budget = this.budget;
+          if (assess(s.plan, this.index, budget, party, s.damage).spent !== budget.target) {
+            throw new Error('Match the target budget before placing tokens.');
           }
+          await deploy({ plan: s.plan, index: this.index, party, tracker: s.tracker, area: view.outline });
+          message = 'Enemies placed, hidden from players. Check positions before revealing them.';
           break;
         }
       }
@@ -519,9 +481,7 @@ export class Builder {
   draw(message = '') {
     const s = this.state;
     const view = this.areaView?.placement;
-    const area = previewIsCurrent(view) ? view.outline : null;
-    if (this.mapPreview && (!previewIsCurrent(this.mapPreview.placement, s.plan) ||
-        this.mapPreview.placement.area !== area)) this.clearPreview();
+    const area = isPlacementContextCurrent(view) ? view.outline : null;
     const { party } = this.participants;
     const available = new Set(party.map(p => p.id));
     const unavailable = s.party.filter(id => !available.has(id));
@@ -640,15 +600,11 @@ export class Builder {
       </div>
       ${message ? `<div class="mk-message" role="status">${esc(message)}</div>` : ''}
       <footer class="mk-line">
-        ${tick('hidden', 'on', 'Hidden enemies', s.hidden)}
         ${tick('tracker', 'on', 'Prepare tracker', s.tracker)}
         <small class="mk-grow">${esc(destination())}</small>
         <button data-cmd="set-area" ${disabled(!placementContext())}>${icon('vector-square')} ${area ? 'Redraw area' : 'Set monster area'}</button>
-        ${this.mapPreview
-          ? `<button data-cmd="move-preview">Move preview</button>
-             <button data-cmd="clear-preview" title="Clear preview" aria-label="Clear preview">${icon('xmark')}</button>`
-          : `<button data-cmd="preview" ${disabled(!area || this.areaPicking || !s.plan.length)}>${icon('map-pin')} Preview placement</button>`}
-        <button data-cmd="deploy" class="mk-primary" ${disabled(!ready || !this.mapPreview || trackerBlocks.length)}>Review &amp; place</button>
+        <button data-cmd="deploy" class="mk-primary" title="Place enemies hidden from players"
+          ${disabled(!ready || !area || this.areaPicking || trackerBlocks.length)}>Place</button>
       </footer>`;
     this.catalog();
     this.root.querySelectorAll('details').forEach((el, i) => { el.open = !!details[i]; });
@@ -681,7 +637,6 @@ class EncounterWindow extends foundry.applications.api.ApplicationV2 {
   _onClose(options) {
     if (this.builder) {
       this.builder.closed = true;
-      this.builder.clearPreview();
       this.builder.clearAreaView();
     }
     return super._onClose(options);

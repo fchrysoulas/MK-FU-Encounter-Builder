@@ -53,14 +53,14 @@ and click opposite corners inside the map. The dashed outline snaps to the
 grid, and the area is remembered in this browser for the current GM, scene,
 and floor. Use **Redraw area** to replace it.
 
-Choose **Preview placement** to see numbered positions inside the area.
-**Move preview** lets you pick a different spot within it; Escape cancels
-picking. A creature's entire token must fit. **Review & place** requires a
-matching budget and current preview. Cancelling creates nothing.
+Click **Place** once the budget matches. Enemies are added directly, hidden
+from players. Only each creature's token base must fit inside the area;
+oversized artwork may extend past its edge. Escape cancels area picking
+without changing the saved area.
 
 - Placement checks map bounds and token occupancy. Check walls, terrain,
-  and hex alignment yourself. Enemies are hostile, unlinked, and hidden by
-  default.
+  and hex alignment before revealing the enemies. Enemies are hostile and
+  unlinked.
 - **Prepare tracker** requires one identifiable friendly token per
   participant and no active encounter. The builder names blocked participants.
   Select one token per PC if needed, then **Refresh** without changing the
@@ -72,9 +72,10 @@ matching budget and current preview. Cancelling creates nothing.
 
 In a disposable world, save two parties with different preferences and
 reopen the builder to verify restoration. Lock an Elite in a four-turn
-encounter, reroll the rest, and round-trip a backup. Set a monster area, move
-a preview within it and cancel, then confirm that no documents were created. Place hidden tokens
-with tracker enabled; check that the source Actor is unchanged and the
+encounter, reroll the rest, and round-trip a backup. Set a monster area and
+cancel a redraw; confirm that no documents were created. Click **Place**
+with tracker enabled; check that the token bases are inside the area,
+the enemies are hidden from players, the source Actor is unchanged, and the
 tracker is at round zero. On V14, repeat on an upper level.
 
 ## Release
